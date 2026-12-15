@@ -3,6 +3,7 @@ import * as Attributes from '../attributes';
 import { ModelWithMetadata } from './model-with-metadata';
 import { AttributeValues } from './model';
 import { MailsyncProcessExit } from 'mailspring-exports';
+import { localized } from '../../intl';
 
 let CategoryStore = null;
 let Contact = null;
@@ -119,6 +120,8 @@ export class Account extends ModelWithMetadata {
     // when the user granted Mail.Send; accounts authorized earlier get it by reconnecting.
     graph_send?: boolean;
     container_folder: string;
+    // Local archives only (provider "local"): the directory holding the archived .eml files.
+    archive_path?: string;
   };
   public label: string;
   public autoaddress: AccountAutoaddress;
@@ -202,6 +205,22 @@ export class Account extends ModelWithMetadata {
     return this.provider === 'gmail';
   }
 
+  // A local archive keeps its mail in files on disk. It has no mail server, so it cannot
+  // send, search a server, or sync contacts and calendars.
+  isLocalArchive() {
+    return this.provider === 'local';
+  }
+
+  // Whether the account can send mail, and so be offered as a sender.
+  canSendMail() {
+    return !this.isLocalArchive();
+  }
+
+  // Whether the account has a server to search or to sync contacts and calendars with.
+  hasMailServer() {
+    return !this.isLocalArchive();
+  }
+
   usesOAuth() {
     return ['gmail', 'office365', 'outlook'].includes(this.provider);
   }
@@ -235,6 +254,8 @@ export class Account extends ModelWithMetadata {
       return 'Office 365';
     } else if (this.provider === 'outlook') {
       return 'Outlook';
+    } else if (this.provider === 'local') {
+      return localized('Local Archive');
     }
     return this.provider;
   }

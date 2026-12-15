@@ -121,7 +121,11 @@ const SERVER_SEARCH_TIMEOUT_MS = 15 * 1000;
  * or SERVER_SEARCH_TIMEOUT_MS has passed, with notes on the accounts it didn't fully search. A
  * server still searching then goes on downloading bodies for later searches to find.
  */
-async function searchMailServersFirst(query: string, accountIds: string[]) {
+async function searchMailServersFirst(query: string, allAccountIds: string[]) {
+  // A local archive has no server, and its stored mail is all of its mail.
+  const accountIds = allAccountIds.filter(
+    (id) => AccountStore.accountForId(id)?.hasMailServer() !== false
+  );
   let ast;
   try {
     ast = SearchQueryParser.parse(query);

@@ -60,8 +60,11 @@ interface QueuedSearch {
 const queues = new Map<string, QueuedSearch[]>();
 let unlisteners: (() => void)[] = [];
 
-// A process resetting the account's cache does not search.
+// A process resetting the account's cache does not search, and a local archive has no server
+// to search: its local index already covers all of its mail.
 function runningSyncProcess(accountId: string): SyncProcess | null {
+  const account = AccountStore.accountForId(accountId);
+  if (account && !account.hasMailServer()) return null;
   const bridge = AppEnv.mailsyncBridge;
   const client = bridge && bridge.clients()[accountId];
   return client && client.spawned && !bridge.isResettingCache(accountId) ? client : null;

@@ -567,7 +567,8 @@ export async function finalizeAndValidateAccount(account: Account) {
   if (account.settings.smtp_port) {
     account.settings.smtp_port /= 1;
   }
-  if (account.label && account.label.includes('@')) {
+  // A local archive's address is synthetic, so its label stays the name the user gave it.
+  if (account.label && account.label.includes('@') && !account.isLocalArchive()) {
     account.label = account.emailAddress;
   }
 

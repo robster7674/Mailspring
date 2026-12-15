@@ -35,7 +35,7 @@ class OnboardingStore extends MailspringStore {
     const identity = IdentityStore.identity();
 
     this._account = new Account({
-      name: identity ? `${identity.firstName || ''} ${identity.lastName || ''}` : '',
+      name: this._identityName(),
       emailAddress: identity ? identity.emailAddress : '',
       settings: {},
     });
@@ -52,6 +52,8 @@ class OnboardingStore extends MailspringStore {
         this._pageStack = ['account-choose', 'account-settings-outlook'];
       } else if (this._account.provider === 'imap') {
         this._pageStack = ['account-choose', 'account-settings', 'account-settings-imap'];
+      } else if (this._account.provider === 'local') {
+        this._pageStack = ['account-choose', 'account-settings-local'];
       } else {
         this._pageStack = ['account-choose', 'account-settings'];
       }
@@ -85,6 +87,11 @@ class OnboardingStore extends MailspringStore {
     }, 100);
   };
 
+  _identityName() {
+    const identity = IdentityStore.identity();
+    return identity ? `${identity.firstName || ''} ${identity.lastName || ''}` : '';
+  }
+
   _onChooseAccountProvider = (provider: string) => {
     const nextPage =
       provider === 'gmail'
@@ -93,13 +100,20 @@ class OnboardingStore extends MailspringStore {
           ? 'account-settings-o365'
           : provider === 'outlook'
             ? 'account-settings-outlook'
-            : 'account-settings';
+            : provider === 'local'
+              ? 'account-settings-local'
+              : 'account-settings';
 
     // Don't carry over any type-specific account information
     this._onSetAccount(
       new Account({
         emailAddress: this._account.emailAddress,
-        name: this._account.name,
+        name:
+          provider === 'local'
+            ? localized('Archive')
+            : this._account.provider === 'local'
+              ? this._identityName()
+              : this._account.name,
         settings: {},
         provider,
       })

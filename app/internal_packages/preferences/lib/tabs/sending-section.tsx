@@ -4,7 +4,7 @@ import { ListensToFluxStore } from 'mailspring-component-kit';
 import ConfigSchemaItem from './config-schema-item';
 
 function getExtendedSendingSchema(configSchema) {
-  const accounts = AccountStore.accounts();
+  const accounts = AccountStore.accounts().filter((acc) => acc.canSendMail());
   // const sendActions = SendActionsStore.sendActions()
   const defaultAccountIdForSend = {
     type: 'string',

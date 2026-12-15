@@ -1297,6 +1297,23 @@ describe('DraftFactory', function draftFactory() {
       expect(draft.accountId).toEqual(secondAccount.id);
       expect(draft.from[0].email).toEqual(secondAccount.defaultMe().email);
     });
+
+    it('never picks a local archive, which cannot send, even when it is the perspective', async () => {
+      const archive = new Account({
+        id: 'local-archive-id',
+        provider: 'local',
+        emailAddress: 'archive-0123456789@local.invalid',
+        settings: { archive_path: '/tmp/archive' },
+      } as any);
+      const accountForId = AccountStore.accountForId.bind(AccountStore);
+      spyOn(AccountStore, 'accountForId').andCallFake((id) =>
+        id === archive.id ? archive : accountForId(id)
+      );
+      setFocusedPerspective(new MailboxPerspective([archive.id]));
+
+      const draft = await DraftFactory.createDraft();
+      expect(draft.accountId).toEqual(AccountStore.accounts()[0].id);
+    });
   });
 
   describe('createDraft with an explicit accountId', () => {

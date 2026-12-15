@@ -87,7 +87,7 @@ function resolveImportAccountId(): string | null {
     return perspective.accountId;
   }
   // Unified view — fall back to the first CardDAV-capable account.
-  const account = AccountStore.accounts().find((a) => a.provider !== 'gmail');
+  const account = AccountStore.accounts().find((a) => a.provider !== 'gmail' && a.hasMailServer());
   return account ? account.id : null;
 }
 

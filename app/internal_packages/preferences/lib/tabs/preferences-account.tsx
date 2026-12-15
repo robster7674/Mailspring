@@ -177,11 +177,18 @@ export class PreferencesAccount extends Component<
     const idx = accounts.findIndex(({ id }) => id === account.id);
     const nearest = accounts[idx - 1] || accounts[idx + 1];
 
-    const detail = [
-      localized(
-        'This removes the account and its mail. Its settings, drafts and scheduled messages saved only on this computer will be lost.'
-      ),
-    ];
+    const detail = account.isLocalArchive()
+      ? [
+          localized(
+            'Mailspring will stop showing this archive. The archived mail stays on disk in %@, and you can add the folder again later.',
+            account.settings.archive_path
+          ),
+        ]
+      : [
+          localized(
+            'This removes the account and its mail. Its settings, drafts and scheduled messages saved only on this computer will be lost.'
+          ),
+        ];
     if (account.provider === 'gmail') {
       detail.push(
         localized(
@@ -243,8 +250,9 @@ export class PreferencesAccount extends Component<
         `Platform: ${process.platform}`,
         `Account State: ${syncState}`,
         `Account Provider: ${provider}`,
-        `IMAP Server: ${settings.imap_host}`,
-        `SMTP Server: ${settings.smtp_host}`,
+        ...(provider === 'local'
+          ? [`Archive Folder: ${settings.archive_path}`]
+          : [`IMAP Server: ${settings.imap_host}`, `SMTP Server: ${settings.smtp_host}`]),
         `--------------------------------------------`,
         logs,
       ].join('\n');
@@ -303,6 +311,12 @@ export class PreferencesAccount extends Component<
           `Mailspring encountered errors syncing this account. Crash reports have been sent to the Mailspring team and we'll work to fix these errors in the next release.`
         );
       default:
+        if (account.isLocalArchive()) {
+          return localized(
+            `Mailspring can't read the archive folder %@ and will keep retrying. Check that the drive is connected.`,
+            account.settings.archive_path
+          );
+        }
         return localized(
           `Mailspring can't connect to %@ and will keep retrying. This usually means your computer is offline. If your internet connection is working, your mail provider may be having trouble.`,
           account.settings.imap_host || account.emailAddress
