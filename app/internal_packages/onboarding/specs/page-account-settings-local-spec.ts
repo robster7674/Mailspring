@@ -47,6 +47,28 @@ describe('AccountLocalSettingsForm', function () {
     expect(account.emailAddress).toBe(emailAddressForLocalArchive('/home/me/Old Mail'));
   });
 
+  it('keeps the address of an archive being reconnected to a moved folder', function () {
+    const { form, onConnect } = formFor({ archive_path: '/media/new/Old Mail' });
+    form.props.account.emailAddress = 'archive-0123456789@local.invalid';
+    form.submit();
+    expect(onConnect.calls[0].args[0].emailAddress).toBe('archive-0123456789@local.invalid');
+  });
+
+  it('treats a symlink to an archive as the same archive', function () {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-'));
+    const link = `${dir}-link`;
+    fs.symlinkSync(dir, link);
+    try {
+      expect(emailAddressForLocalArchive(link)).toBe(emailAddressForLocalArchive(dir));
+    } finally {
+      fs.unlinkSync(link);
+      fs.rmdirSync(dir);
+    }
+  });
+
   it('gives each folder its own undeliverable address, so two archives are two accounts', function () {
     const a = emailAddressForLocalArchive('/home/me/Archive A');
     expect(a).toMatch(/^archive-[0-9a-f]{10}@local\.invalid$/);

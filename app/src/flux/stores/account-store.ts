@@ -334,7 +334,7 @@ class _AccountStore extends MailspringStore {
       const aliases = [];
       for (const acc of this._accounts) {
         // A local archive's address is synthetic and it cannot send, so it is never a sender.
-        if (acc.isLocalArchive()) continue;
+        if (!acc.canSendMail()) continue;
         aliases.push(acc.me());
         for (const alias of acc.aliases) {
           const aliasContact = acc.meUsingAlias(alias);

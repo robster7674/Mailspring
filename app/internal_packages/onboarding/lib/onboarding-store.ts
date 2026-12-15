@@ -35,7 +35,7 @@ class OnboardingStore extends MailspringStore {
     const identity = IdentityStore.identity();
 
     this._account = new Account({
-      name: identity ? `${identity.firstName || ''} ${identity.lastName || ''}` : '',
+      name: this._identityName(),
       emailAddress: identity ? identity.emailAddress : '',
       settings: {},
     });
@@ -87,6 +87,11 @@ class OnboardingStore extends MailspringStore {
     }, 100);
   };
 
+  _identityName() {
+    const identity = IdentityStore.identity();
+    return identity ? `${identity.firstName || ''} ${identity.lastName || ''}` : '';
+  }
+
   _onChooseAccountProvider = (provider: string) => {
     const nextPage =
       provider === 'gmail'
@@ -103,7 +108,12 @@ class OnboardingStore extends MailspringStore {
     this._onSetAccount(
       new Account({
         emailAddress: this._account.emailAddress,
-        name: provider === 'local' ? localized('Archive') : this._account.name,
+        name:
+          provider === 'local'
+            ? localized('Archive')
+            : this._account.provider === 'local'
+              ? this._identityName()
+              : this._account.name,
         settings: {},
         provider,
       })

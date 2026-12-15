@@ -64,7 +64,7 @@ let unlisteners: (() => void)[] = [];
 // to search: its local index already covers all of its mail.
 function runningSyncProcess(accountId: string): SyncProcess | null {
   const account = AccountStore.accountForId(accountId);
-  if (account && account.isLocalArchive()) return null;
+  if (account && !account.hasMailServer()) return null;
   const bridge = AppEnv.mailsyncBridge;
   const client = bridge && bridge.clients()[accountId];
   return client && client.spawned && !bridge.isResettingCache(accountId) ? client : null;

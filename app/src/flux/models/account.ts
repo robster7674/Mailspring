@@ -211,6 +211,16 @@ export class Account extends ModelWithMetadata {
     return this.provider === 'local';
   }
 
+  // Whether the account can send mail, and so be offered as a sender.
+  canSendMail() {
+    return !this.isLocalArchive();
+  }
+
+  // Whether the account has a server to search or to sync contacts and calendars with.
+  hasMailServer() {
+    return !this.isLocalArchive();
+  }
+
   usesOAuth() {
     return ['gmail', 'office365', 'outlook'].includes(this.provider);
   }

@@ -13,16 +13,24 @@ is described in Mailspring-Sync's `docs/local-archive.md`.
 - **Browsing and search:** folders and messages come from the engine like any account's. Search
   uses the local index; `server-search.ts` skips local archives.
 - **Sending:** a local archive is never a sender. It is left out of `AccountStore.aliases()`
-  (the From menu) and `DraftFactory._accountForNewDraft()` never picks it.
+  (the From menu) and the "Send new messages from" preference, and
+  `DraftFactory._accountForNewDraft()` never picks it (`Account.canSendMail()`).
 - **Tasks:** the engine refuses anything that needs a mail server (flags, moves, drafts...) with
   error key `local-archive-unsupported`.
 - **Removing it:** only the database rows go. The prompt names the folder, which stays on disk.
 
 ## Building
 
-The `mailsync` submodule points at `robster7674/Mailspring-Sync` (`feature/local-archive`). Its
-commits have no prebuilt binary on Mailspring's S3, so build mailsync from the submodule
-(`mailsync/build.sh`, or the steps in `mailsync/CLAUDE.md`) and copy it to `app/mailsync`.
+The `mailsync` submodule points at `robster7674/Mailspring-Sync`. Its commits have no prebuilt
+binary on Mailspring's S3, so check the submodule out and build mailsync from it
+(`mailsync/build.sh`, or the steps in `mailsync/CLAUDE.md`); with the submodule present,
+`npm install` doesn't try to download one.
+
+- `test.yaml` checks the submodule out; the specs never start mailsync.
+- `build-linux.yaml` already builds mailsync from source, so it packages the fork's engine.
+- `build-windows.yaml`, `build-macos.yaml` and `build-linux-arm64.yaml` (manual dispatch) still
+  expect an S3 prebuild and fail at `npm ci`. They need a build-from-source step before they can
+  package a release of the fork.
 
 ## Still to do
 

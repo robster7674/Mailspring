@@ -500,7 +500,7 @@ class DraftFactory {
 
   // Never a local archive: it has no server to send from.
   _accountForNewDraft() {
-    const canSend = (account: Account) => account && !account.isLocalArchive();
+    const canSend = (account: Account) => account && account.canSendMail();
     const defAccountId = AppEnv.config.get('core.sending.defaultAccountIdForSend');
     const account = AccountStore.accountForId(defAccountId);
     if (canSend(account)) return account;
