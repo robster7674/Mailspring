@@ -9,7 +9,7 @@ export default {
         properties: {
           language: {
             type: 'string',
-            title: 'Interface Langauge',
+            title: 'Interface Language',
             default: '',
           },
         },
@@ -24,6 +24,16 @@ export default {
           },
         },
       },
+      updates: {
+        type: 'object',
+        properties: {
+          checkAutomatically: {
+            type: 'boolean',
+            default: true,
+            title: localized('Automatically check for updates'),
+          },
+        },
+      },
       appearance: {
         type: 'object',
         properties: {
@@ -31,6 +41,11 @@ export default {
             type: 'boolean',
             default: true,
             title: localized('Use system accent color'),
+          },
+          adaptEmailsInDarkThemes: {
+            type: 'boolean',
+            default: false,
+            title: localized('Adapt light emails in dark themes'),
           },
         },
       },
@@ -49,7 +64,7 @@ export default {
             note:
               process.platform === 'linux'
                 ? localized(
-                    'On Linux you need to restart Mailspring for the tray icon to disappear.'
+                    'Needs libappindicator or libayatana-appindicator. Turning it off takes effect after a restart.'
                   )
                 : undefined,
           },
@@ -109,6 +124,10 @@ export default {
         type: 'string',
         default: 'Gmail',
       },
+      keymapSingleKeys: {
+        type: 'boolean',
+        default: true,
+      },
       attachments: {
         type: 'object',
         properties: {
@@ -138,6 +157,13 @@ export default {
               localized('Manually'),
             ],
             title: localized('When reading messages, mark as read'),
+          },
+          unreadViewReleaseReadOnNext: {
+            type: 'boolean',
+            default: false,
+            title: localized(
+              'Remove read threads from the Unread view when you open another thread'
+            ),
           },
           autoloadImages: {
             type: 'boolean',
@@ -173,17 +199,6 @@ export default {
             type: 'boolean',
             default: false,
             title: localized('Display conversations in descending chronological order'),
-          },
-          emailRenderMode: {
-            type: 'string',
-            default: 'theme',
-            enum: ['theme', 'light', 'dark'],
-            enumLabels: [
-              localized('Match app theme'),
-              localized('Light email mode'),
-              localized('Dark email mode'),
-            ],
-            title: localized('Email body appearance'),
           },
         },
       },
@@ -355,6 +370,11 @@ export default {
             type: 'boolean',
             default: true,
             title: localized('Show notifications for new unread messages'),
+          },
+          enabledForCalendarAlerts: {
+            type: 'boolean',
+            default: true,
+            title: localized('Show notifications for calendar alerts'),
           },
           enabledForRepeatedTrackingEvents: {
             type: 'boolean',

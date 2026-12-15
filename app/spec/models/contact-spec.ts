@@ -24,6 +24,23 @@ describe('Contact', function () {
     expect(c1.email).toBe('evan@mailspring.com');
   });
 
+  it('trims surrounding whitespace from email addresses', function () {
+    const fromConstructor = new Contact({
+      name: 'Joash McBain',
+      email: ' joashm@fairfieldspecialtyeggs.com\t',
+    });
+    expect(fromConstructor.email).toBe('joashm@fairfieldspecialtyeggs.com');
+    expect(fromConstructor.isValid()).toBe(true);
+
+    const fromJSON = new Contact({});
+    fromJSON.fromJSON({
+      name: 'Joash McBain',
+      email: '\u00a0joashm@fairfieldspecialtyeggs.com\r\n',
+    });
+    expect(fromJSON.email).toBe('joashm@fairfieldspecialtyeggs.com');
+    expect(fromJSON.isValid()).toBe(true);
+  });
+
   it('correctly parses first and last names', function () {
     const c1 = new Contact({ name: 'Evan Morikawa' });
     expect(c1.firstName()).toBe('Evan');
@@ -140,10 +157,93 @@ describe('Contact', function () {
     expect(c3.fullName()).toBe('Ricky Bobby von Smith (Awesome Employee)');
   });
 
+  it('does not mistake a suffix after a comma for last, first', function () {
+    const c1 = new Contact({ name: 'Jane Doe, MD' });
+    expect(c1.firstName()).toBe('Jane');
+    expect(c1.lastName()).toBe('Doe');
+
+    const c2 = new Contact({ name: 'John Smith, Jr.' });
+    expect(c2.fullName()).toBe('John Smith');
+
+    const c3 = new Contact({ name: 'Jane Doe, M.D., Ph.D.' });
+    expect(c3.fullName()).toBe('Jane Doe');
+
+    const c4 = new Contact({ name: 'Doe, John, Jr.' });
+    expect(c4.firstName()).toBe('John');
+    expect(c4.lastName()).toBe('Doe');
+
+    const c5 = new Contact({ name: 'Kumar, V' });
+    expect(c5.firstName()).toBe('V');
+    expect(c5.lastName()).toBe('Kumar');
+
+    const c6 = new Contact({ name: 'Kumar, V.' });
+    expect(c6.firstName()).toBe('V.');
+    expect(c6.lastName()).toBe('Kumar');
+
+    const c7 = new Contact({ name: 'Rahman, Md' });
+    expect(c7.firstName()).toBe('Md');
+    expect(c7.lastName()).toBe('Rahman');
+  });
+
+  it('strips dotted suffixes like Ph.D.', function () {
+    const c1 = new Contact({ name: 'John Smith Ph.D.' });
+    expect(c1.lastName()).toBe('Smith');
+  });
+
   it('should properly return `You` as the display name for the current user', function () {
     const c1 = new Contact({ name: ' Test Monkey', email: this.account.emailAddress });
     expect(c1.displayName()).toBe('You (tester@mailspring.com)');
     expect(c1.displayName({ compact: true })).toBe('You');
+  });
+
+  describe('fromString', function () {
+    it('parses a name and an email address', function () {
+      const c1 = Contact.fromString('Ben Gotow <ben@mailspring.com>');
+      expect(c1.name).toBe('Ben Gotow');
+      expect(c1.email).toBe('ben@mailspring.com');
+    });
+
+    it('parses a bare email address', function () {
+      const c1 = Contact.fromString('ben@mailspring.com');
+      expect(c1.name).toBe('');
+      expect(c1.email).toBe('ben@mailspring.com');
+    });
+
+    it('assigns the accountId and a deterministic id', function () {
+      const c1 = Contact.fromString('Ben <ben@mailspring.com>', { accountId: 'a1' });
+      expect(c1.accountId).toBe('a1');
+      expect(c1.id).toBe('local-a1-ben@mailspring.com');
+    });
+
+    it('prefers the address in angle brackets when the string contains several', function () {
+      const c1 = Contact.fromString('ben@mailspring.com <ben@mailspring.com>');
+      expect(c1.name).toBe('ben@mailspring.com');
+      expect(c1.email).toBe('ben@mailspring.com');
+
+      const c2 = Contact.fromString('Ben (old: ben@old.com) <ben@mailspring.com>');
+      expect(c2.name).toBe('Ben (old: ben@old.com)');
+      expect(c2.email).toBe('ben@mailspring.com');
+    });
+
+    it('uses the last address when several appear without angle brackets', function () {
+      const c1 = Contact.fromString('ben@old.com ben@mailspring.com');
+      expect(c1.name).toBe('ben@old.com');
+      expect(c1.email).toBe('ben@mailspring.com');
+    });
+
+    it('does not throw when the string contains no email address', function () {
+      const c1 = Contact.fromString('Ben Gotow');
+      expect(c1.name).toBe('Ben Gotow');
+      expect(c1.email).toBe('');
+
+      const c2 = Contact.fromString('Ben Gotow <>');
+      expect(c2.name).toBe('Ben Gotow <>');
+      expect(c2.email).toBe('');
+
+      const c3 = Contact.fromString('');
+      expect(c3.name).toBe('');
+      expect(c3.email).toBe('');
+    });
   });
 
   describe('isMe', function () {

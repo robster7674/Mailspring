@@ -7,6 +7,8 @@ import {
   DraftStore,
   DraftEditingSession,
   MessageWithEditorState,
+  DragDropTypes,
+  EmlUtils,
   File,
 } from 'mailspring-exports';
 import { webUtils } from 'electron';
@@ -41,6 +43,9 @@ interface ComposerViewState {
   quotedTextHidden: boolean;
   quotedTextPresent: boolean;
   isDropping: boolean;
+  attachingThreadCount: number;
+  awaitingAddsToSend: boolean;
+  sending: boolean;
 }
 // The ComposerView is a unique React component because it (currently) is a
 // singleton. Normally, the React way to do things would be to re-render the
@@ -50,6 +55,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
 
   _mounted = false;
   _mouseDownTarget: HTMLElement = null;
+  _unlistenDraftStore: () => void = null;
 
   dropzone = React.createRef<DropZone>();
   sendButton = React.createRef<SendActionButton>();
@@ -78,8 +84,10 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
 
     this.state = {
       isDropping: false,
+      attachingThreadCount: 0,
       quotedTextPresent: hasBlockquote(draft.bodyEditorState),
       quotedTextHidden: hideQuotedTextByDefault(draft),
+      ...this._sendStateFromStore(),
     };
   }
 
@@ -87,6 +95,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
     const { date, files } = this.props.draft;
 
     this._mounted = true;
+    this._unlistenDraftStore = DraftStore.listen(this._onDraftStoreChanged);
 
     files.forEach((file) => {
       if (Utils.shouldDisplayAsImage(file)) {
@@ -119,6 +128,26 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
 
   componentWillUnmount() {
     this._mounted = false;
+    this._unlistenDraftStore();
+  }
+
+  _sendStateFromStore() {
+    const { headerMessageId } = this.props.session;
+    return {
+      awaitingAddsToSend: DraftStore.isAwaitingAddsToSend(headerMessageId),
+      sending: DraftStore.isSendingDraft(headerMessageId),
+    };
+  }
+
+  _onDraftStoreChanged = (change?: { headerMessageId?: string }) => {
+    if (change && change.headerMessageId === this.props.session.headerMessageId) {
+      this.setState(this._sendStateFromStore());
+    }
+  };
+
+  _sendHasStarted() {
+    const { awaitingAddsToSend, sending } = this._sendStateFromStore();
+    return awaitingAddsToSend || sending;
   }
 
   focus() {
@@ -140,8 +169,10 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
 
   _renderContent() {
     const restrictWidth = AppEnv.config.get('core.reading.restrictMaxWidth');
-    const { quotedTextHidden, quotedTextPresent } = this.state;
+    const { quotedTextHidden, quotedTextPresent, awaitingAddsToSend, sending } = this.state;
     const { draft, session } = this.props;
+    // Send uses the draft as it is once the adds it waits for land, so editing stops at Send.
+    const locked = awaitingAddsToSend || sending;
 
     return (
       <div className={`composer-centered ${restrictWidth && 'restrict-width'}`}>
@@ -156,6 +187,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
               <ComposerEditorPlaintext
                 ref={this.editor as React.RefObject<ComposerEditorPlaintext>}
                 value={draft.body}
+                readOnly={locked}
                 propsForPlugins={{ draft, session }}
                 onFileReceived={this._onFileReceived}
                 onDrop={(e) => this.dropzone.current._onDrop(e as React.DragEvent<HTMLDivElement>)}
@@ -168,6 +200,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
                 <ComposerEditor
                   ref={this.editor as React.RefObject<ComposerEditor>}
                   value={draft.bodyEditorState}
+                  locked={locked}
                   className={quotedTextHidden && 'hiding-quoted-text'}
                   propsForPlugins={{ draft, session }}
                   onFileReceived={this._onFileReceived}
@@ -202,7 +235,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
               </>
             )}
 
-            <AttachmentsArea draft={draft} />
+            <AttachmentsArea draft={draft} attaching={this.state.attachingThreadCount > 0} />
           </div>
           <div className="composer-footer-region">
             <InjectedComponentSet
@@ -244,6 +277,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
 
   _onMouseUpComposerBody = (event: React.MouseEvent<HTMLDivElement>) => {
     if (
+      !this._sendHasStarted() &&
       event.target === this._mouseDownTarget &&
       !this._inFooterRegion(event.target as HTMLElement)
     ) {
@@ -267,6 +301,10 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
   };
 
   _shouldAcceptDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    if (this._sendHasStarted()) {
+      return false;
+    }
+
     // If the drag was initiated within Slate, let Slate handle it by falling through
     // and not preventing default. Slate can drag-drop image (void) nodes on it's own.
     if (event.dataTransfer.types.includes('application/x-slate-fragment')) {
@@ -278,7 +316,11 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
     const hasNativeFile = event.dataTransfer.types.includes('Files');
     const hasNonNativeFilePath = nonNativeFilePath !== null;
 
-    return hasNativeFile || hasNonNativeFilePath;
+    return hasNativeFile || hasNonNativeFilePath || this._hasThreadsForDrop(event);
+  };
+
+  _hasThreadsForDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    return event.dataTransfer.types.includes(DragDropTypes.ThreadsDragType);
   };
 
   _nonNativeFilePathForDrop = (event: React.DragEvent<HTMLDivElement>) => {
@@ -313,9 +355,80 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
       this._onFileReceived(uri);
       event.preventDefault();
     }
+
+    // dataTransfer is only valid for the duration of this handler, so read the
+    // payload now and hand the ids off to an async worker.
+    if (this._hasThreadsForDrop(event)) {
+      this._onThreadsReceived(event.dataTransfer.getData(DragDropTypes.ThreadsDragType));
+      event.preventDefault();
+    }
   };
 
-  _onFileReceived = (filePath: string) => {
+  _onThreadsReceived = async (json: string) => {
+    let threadIds: string[] = [];
+    try {
+      threadIds = JSON.parse(json).threadIds || [];
+    } catch (err) {
+      return;
+    }
+    if (!threadIds.length) {
+      return;
+    }
+
+    // Fetching the raw message from the sync engine is a remote round trip, so
+    // show a placeholder in the attachments area until the files land.
+    const dropCount = threadIds.length;
+    this.setState((state) => ({ attachingThreadCount: state.attachingThreadCount + dropCount }));
+
+    let staged: Array<{ filePath: string }> = [];
+    let unavailableThreadIds: string[] = [];
+    try {
+      ({ staged, unavailableThreadIds } = await EmlUtils.stageThreadsAsEml(threadIds));
+    } catch (err) {
+      AppEnv.reportError(err);
+    } finally {
+      if (this._mounted) {
+        this.setState((state) => ({
+          attachingThreadCount: state.attachingThreadCount - dropCount,
+        }));
+      }
+    }
+
+    if (!this._mounted) {
+      return;
+    }
+    for (const { filePath } of staged) {
+      Actions.addAttachment({
+        filePath,
+        headerMessageId: this.props.draft.headerMessageId,
+        // The attachment store copies the file into its own directory before
+        // this fires, so the staged copy is free to go.
+        onCreated: () => EmlUtils.discardStagedEml(filePath),
+      });
+    }
+
+    // A thread with nothing exportable in it and a fetch that failed are
+    // different problems, and only the second one is worth retrying.
+    const problems = [];
+    if (unavailableThreadIds.length) {
+      problems.push(
+        localized('One or more of the conversations have no message that can be attached.')
+      );
+    }
+    if (staged.length < threadIds.length - unavailableThreadIds.length) {
+      problems.push(
+        localized('One or more of the original messages could not be downloaded. Please try again.')
+      );
+    }
+    if (problems.length) {
+      AppEnv.showErrorDialog(problems.join('\n\n'));
+    }
+  };
+
+  _onFileReceived = (filePath: string | Promise<string>) => {
+    if (this._sendHasStarted()) {
+      return;
+    }
     // called from onDrop and onFilePaste - assume images should be inline
     Actions.addAttachment({
       filePath: filePath,
@@ -348,7 +461,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
     // immediately and synchronously updated as soon as this function
     // fires. Since `setState` is asynchronous, if we used that as our only
     // check, then we might get a false reading.
-    if (DraftStore.isSendingDraft(this.props.draft.headerMessageId)) {
+    if (this._sendHasStarted()) {
       return false;
     }
 
@@ -430,6 +543,9 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
   };
 
   _onSelectAttachment = () => {
+    if (this._sendHasStarted()) {
+      return;
+    }
     Actions.selectAttachment({ headerMessageId: this.props.draft.headerMessageId });
   };
 
@@ -487,7 +603,10 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
                     isValidDraft={this._isValidDraft}
                   />
                   <DeleteButton onClick={this._onDestroyDraft} />
-                  <AttachFileButton onClick={this._onSelectAttachment} />
+                  <AttachFileButton
+                    disabled={this.state.awaitingAddsToSend || this.state.sending}
+                    onClick={this._onSelectAttachment}
+                  />
 
                   <div style={{ order: 0, flex: 1 }} />
 
@@ -496,6 +615,7 @@ export default class ComposerView extends React.Component<ComposerViewProps, Com
                     ref={this.sendButton}
                     style={{ order: -100 }}
                     draft={this.props.draft}
+                    attaching={this.state.awaitingAddsToSend}
                     isValidDraft={this._isValidDraft}
                   />
                 </RovingTabIndexToolbar>
@@ -517,9 +637,10 @@ const DropToAttachCover = (props: { visible: boolean }) => (
   </div>
 );
 
-const AttachFileButton = (props: { onClick: () => void }) => (
+const AttachFileButton = (props: { disabled: boolean; onClick: () => void }) => (
   <button
     tabIndex={-1}
+    disabled={props.disabled}
     className="btn btn-toolbar btn-attach"
     style={{ order: 0 }}
     title={localized('Attach File')}

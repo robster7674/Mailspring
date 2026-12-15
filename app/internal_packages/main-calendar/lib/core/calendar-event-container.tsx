@@ -1,8 +1,11 @@
 import React from 'react';
 import ReactDOM from 'react-dom';
+import { CalendarDateUtils, isRTL } from 'mailspring-exports';
 
 import { EventOccurrence } from './calendar-data-source';
 import { CalendarContainerType } from './calendar-drag-types';
+import { allDayColumnStartUnix } from './calendar-drag-utils';
+import { DAY_DUR } from './week-view-helpers';
 
 export interface CalendarEventArgs {
   /** The underlying DOM mouse event */
@@ -24,6 +27,7 @@ interface CalendarEventContainerProps {
   onCalendarMouseUp: (args: CalendarEventArgs) => void;
   onCalendarDoubleClick?: (args: CalendarEventArgs) => void;
   onCalendarClick?: (args: CalendarEventArgs) => void;
+  onCalendarContextMenu?: (args: CalendarEventArgs) => void;
 }
 
 export class CalendarEventContainer extends React.Component<CalendarEventContainerProps> {
@@ -74,6 +78,12 @@ export class CalendarEventContainer extends React.Component<CalendarEventContain
     // Only fire for background double-clicks (not on events).
     // CalendarEvent components stop propagation of their own double-clicks.
     this._runPropsHandler('onCalendarDoubleClick', event.nativeEvent);
+  };
+
+  _onCalendarContextMenu = (event: React.MouseEvent) => {
+    // Only fire for background right-clicks (not on events).
+    // CalendarEvent and MonthViewEvent components stop propagation of their own.
+    this._runPropsHandler('onCalendarContextMenu', event.nativeEvent);
   };
 
   _runPropsHandler(name: keyof CalendarEventContainerProps, event: MouseEvent) {
@@ -167,10 +177,13 @@ export class CalendarEventContainer extends React.Component<CalendarEventContain
             : event.clientX - rect.left;
         width = rect.width;
 
-        // Calculate time as percentage through the day
+        // The grid is 24 wall-clock hours, so a fraction of it is a time of day — not a share of
+        // the day's elapsed seconds, which lands up to an hour off the gridline on a DST day.
         const percentDay = Math.max(0, Math.min(1, y / height));
-        const timeOffset = (endTime - startTime) * percentDay;
-        time = startTime + timeOffset;
+        time = CalendarDateUtils.secondsIntoDayUnix(
+          CalendarDateUtils.calendarDateFromUnix(startTime),
+          Math.round(percentDay * DAY_DUR)
+        );
         break;
       }
 
@@ -184,21 +197,22 @@ export class CalendarEventContainer extends React.Component<CalendarEventContain
         width = rect.width;
         height = rect.height;
 
-        // Calculate which day based on X position as percentage of the week
-        const percentWeek = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-        const numDays = Math.ceil((endTime - startTime) / 86400); // seconds per day
-        const dayIndex = Math.min(Math.floor(percentWeek * numDays), numDays - 1);
-        time = startTime + dayIndex * 86400;
+        // Resolve the day in date space so the column count matches what the view rendered and
+        // the result lands on a real calendar midnight — a seconds-based bucket count and offset
+        // both drift a day across a DST transition.
+        const percentWeek = (event.clientX - rect.left) / rect.width;
+        time = allDayColumnStartUnix(startTime, endTime, percentWeek);
         break;
       }
 
       case 'month-cell': {
-        // Month view: the container IS the day, just use its start time
+        // Bars sit on a grid that follows the text direction, so measure from its start edge.
         x = event.clientX - rect.left;
         y = event.clientY - rect.top;
         width = rect.width;
         height = rect.height;
-        time = startTime;
+        const fromLeft = x / width;
+        time = allDayColumnStartUnix(startTime, endTime, isRTL ? 1 - fromLeft : fromLeft);
         break;
       }
 
@@ -239,6 +253,7 @@ export class CalendarEventContainer extends React.Component<CalendarEventContain
         onMouseMove={this._onCalendarMouseMove}
         onClick={this._onCalendarClick}
         onDoubleClick={this._onCalendarDoubleClick}
+        onContextMenu={this._onCalendarContextMenu}
       >
         {this.props.children}
       </div>

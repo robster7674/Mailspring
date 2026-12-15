@@ -19,6 +19,22 @@ function makeEventId() {
   return crypto.randomBytes(16).toString('hex');
 }
 
+// console.log can itself throw (eg. EPIPE writing to a closed stdout/stderr
+// pipe on Linux, when the terminal or launcher that started Mailspring has
+// exited). These calls run inside network callbacks rather than the
+// top-level uncaughtException handler, so a stray throw here escapes as an
+// unrelated "write EPIPE" crash reported from this file (Sentry:
+// MAILSPRING-CLIENT-2N) instead of whatever actually went wrong. main.js
+// already swallows EPIPE at the stream level, but never let a logging call
+// in here fail regardless.
+function safeLog(message) {
+  try {
+    console.log(message);
+  } catch (e) {
+    // ignore
+  }
+}
+
 // Filenames Sentry should not classify as "in_app": Node internals,
 // chrome-extension URLs, anonymous/eval pseudo-files, and anything that
 // isn't an absolute path. Mirrors what raven-node did in utils.js.
@@ -68,10 +84,26 @@ function parseStack(stack) {
   return frames.reverse();
 }
 
-function buildEvent({ err, extra, deviceHash, release, tags }) {
+// V8 throws this when it fails to compile a module's source text (see
+// node:internal/vm makeContextifyScript). Every report we've seen
+// (MAILSPRING-CLIENT-9C) has its entire stack inside node/electron
+// internals and node_modules — e.g. loading react-dom's bundled CJS file
+// out of app.asar — with no application code involved. That points to the
+// installed files themselves being corrupted or altered on disk (AV
+// software rewriting files it scans, a bad disk sector, a partial
+// extraction/update) rather than a bug we can fix here, and repeated
+// occurrences per launch (one per window that requires the damaged file)
+// make it noisy. Only skip it when nothing in_app is on the stack, so a
+// genuine syntax error in our own code still gets reported.
+const CONTEXTIFY_SCRIPT_ERROR = /^Failed to construct 'ContextifyScript':/;
+
+function isUnactionableCorruptionError(err, frames) {
+  return CONTEXTIFY_SCRIPT_ERROR.test(err.message || '') && frames.every(f => !f.in_app);
+}
+
+function buildEvent({ err, frames, extra, deviceHash, release, tags }) {
   const message = err.message || 'Unknown error';
   const name = err.name || 'Error';
-  const frames = parseStack(err.stack);
   // Sentry's Relay rejects events whose stacktrace.frames is empty
   // (it's marked nonempty in the schema), so omit stacktrace entirely
   // when we couldn't parse any frames.
@@ -79,7 +111,7 @@ function buildEvent({ err, extra, deviceHash, release, tags }) {
   if (frames.length > 0) {
     exceptionValue.stacktrace = { frames };
   }
-  return {
+  const event = {
     event_id: makeEventId(),
     timestamp: Date.now() / 1000,
     platform: 'node',
@@ -91,6 +123,16 @@ function buildEvent({ err, extra, deviceHash, release, tags }) {
     extra: extra || {},
     exception: { values: [exceptionValue] },
   };
+  // Without an explicit fingerprint, Sentry groups solely by stacktrace.
+  // Callers that throw several distinct, recognizable failure modes from
+  // one shared call site (eg. MailsyncProcess._spawnAndWait) attach a
+  // `fingerprint` array to the Error so those failures land in separate
+  // issues instead of collapsing into one bucket keyed off whichever
+  // message happened to report first.
+  if (Array.isArray(err.fingerprint) && err.fingerprint.every(part => typeof part === 'string')) {
+    event.fingerprint = err.fingerprint;
+  }
+  return event;
 }
 
 function sendEnvelope(event, release) {
@@ -114,7 +156,7 @@ function sendEnvelope(event, release) {
     },
   });
   req.on('error', e => {
-    console.log(`Sentry: ${e.message}`);
+    safeLog(`Sentry: ${e.message}`);
   });
   req.on('response', res => {
     // Drain the response so the socket can be released back to the agent
@@ -122,7 +164,7 @@ function sendEnvelope(event, release) {
     res.on('data', () => {});
     res.on('end', () => {
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        console.log(`Sentry: ${res.statusCode} - ${res.statusMessage}`);
+        safeLog(`Sentry: ${res.statusCode} - ${res.statusMessage}`);
       }
     });
   });
@@ -150,7 +192,7 @@ module.exports = class SentryErrorReporter {
           }
         });
       } catch (err) {
-        console.error(err);
+        safeLog(err);
       }
     }
   }
@@ -178,9 +220,16 @@ module.exports = class SentryErrorReporter {
       err = new Error(message);
     }
 
+    const frames = parseStack(err.stack);
+    if (isUnactionableCorruptionError(err, frames)) {
+      safeLog(`Sentry: skipped unactionable error: ${err.message}`);
+      return;
+    }
+
     const release = this.getRelease();
     const event = buildEvent({
       err,
+      frames,
       extra,
       deviceHash: this.deviceHash,
       release,
@@ -193,7 +242,7 @@ module.exports = class SentryErrorReporter {
     try {
       sendEnvelope(event, release);
     } catch (e) {
-      console.log(`Sentry: ${e.message}`);
+      safeLog(`Sentry: ${e.message}`);
     }
   }
 };

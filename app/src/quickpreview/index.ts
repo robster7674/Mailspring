@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import path from 'path';
 import { File } from 'mailspring-exports';
 import { ipcRenderer } from 'electron';
+import { developerToolsAvailable } from '../developer-tools';
 
 // Generate token via IPC to ensure it's stored in the main process
 async function generatePreviewToken(previewPath: string): Promise<string> {
@@ -40,6 +41,8 @@ const filesRoot = __dirname.replace('app.asar', 'app.asar.unpacked');
 
 const FileSizeLimit = 5 * 1024 * 1024;
 const ThumbnailWidth = 320 * (11 / 8.5);
+// Budget for generating a single thumbnail, shared by both strategies.
+const PreviewTimeout = 5000;
 const QuicklookIsAvailable = process.platform === 'darwin';
 const PDFJSRoot = path.join(filesRoot, 'pdfjs-4.3.136');
 
@@ -190,16 +193,21 @@ const PreviewWindowMenuTemplate: Electron.MenuItemConstructorOptions[] = [
           if (focusedWindow) focusedWindow.setFullScreen(!focusedWindow.isFullScreen());
         },
       },
-      {
-        label: 'Toggle Developer Tools',
-        accelerator: (function () {
-          if (process.platform === 'darwin') return 'Alt+Command+I';
-          else return 'Ctrl+Shift+I';
-        })(),
-        click: function (item, focusedWindow) {
-          if (focusedWindow) (focusedWindow as Electron.BrowserWindow).webContents.toggleDevTools();
-        },
-      },
+      ...(developerToolsAvailable()
+        ? [
+            {
+              label: 'Toggle Developer Tools',
+              accelerator: (function () {
+                if (process.platform === 'darwin') return 'Alt+Command+I';
+                else return 'Ctrl+Shift+I';
+              })(),
+              click: function (item, focusedWindow) {
+                if (focusedWindow)
+                  (focusedWindow as Electron.BrowserWindow).webContents.toggleDevTools();
+              },
+            },
+          ]
+        : []),
     ],
   },
 ];
@@ -234,6 +242,7 @@ export function displayQuickPreviewWindow(filePath: string) {
         nodeIntegration: false,
         contextIsolation: true,
         partition: QuickPreviewPartition,
+        devTools: developerToolsAvailable(),
       },
     });
 
@@ -333,6 +342,7 @@ function _createCaptureWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       partition: QuickPreviewPartition,
+      devTools: developerToolsAvailable(),
     },
   });
 
@@ -419,7 +429,7 @@ async function _generateNextCrossplatformPreview() {
   const timer = setTimeout(() => {
     console.warn(`Thumbnail generation timed out for ${filePath}`);
     onFinalize(false);
-  }, 5000);
+  }, PreviewTimeout);
 
   const onRendererSuccess = () => {
     onFinalize(true);
@@ -459,18 +469,32 @@ async function _generateQuicklookPreview({ filePath }: { filePath: string }) {
       pathQuoted,
     ];
 
-    execFile(cmd, args, (error, stdout, stderr) => {
-      // Note: sometimes qlmanage outputs to stderr but still successfully
-      // produces a thumbnail. It complains about bad plugins pretty often.
-      if (
-        error ||
-        stdout.match(/No thumbnail created/i) ||
-        (stderr && !stdout.includes('produced one thumbnail'))
-      ) {
-        resolve(false);
-      } else {
-        resolve(true);
+    // qlmanage can hang indefinitely rather than failing -- an attachment saved
+    // without an extension is enough to do it, and Mailspring writes those out
+    // as "noname". Without a timeout the callback never fires and the child is
+    // never reaped, so each one leaks holding a pkd connection open; enough of
+    // them exhausts pkd's thread pool and every app that builds a Share menu
+    // then deadlocks on a synchronous XPC call to it.
+    // SIGKILL rather than the default SIGTERM: qlmanage handles SIGTERM and
+    // exits 0, so the timeout would look like a success and we would report a
+    // thumbnail that was never written.
+    execFile(
+      cmd,
+      args,
+      { timeout: PreviewTimeout, killSignal: 'SIGKILL' },
+      (error, stdout, stderr) => {
+        // Note: sometimes qlmanage outputs to stderr but still successfully
+        // produces a thumbnail. It complains about bad plugins pretty often.
+        if (
+          error ||
+          stdout.match(/No thumbnail created/i) ||
+          (stderr && !stdout.includes('produced one thumbnail'))
+        ) {
+          resolve(false);
+        } else {
+          resolve(true);
+        }
       }
-    });
+    );
   });
 }

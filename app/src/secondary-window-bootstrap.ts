@@ -14,6 +14,7 @@
 //
 // Extend the standard promise class a bit
 import './promise-extensions';
+import './safe-shell';
 
 import { bootstrapRendererProfiler } from './renderer-profiler-bootstrap';
 bootstrapRendererProfiler();

@@ -1,15 +1,17 @@
 import MailspringStore from 'mailspring-store';
 
-const EMAIL_RENDER_MODE_KEY = 'core.reading.emailRenderMode';
+export const ADAPT_EMAILS_KEY = 'core.appearance.adaptEmailsInDarkThemes';
 
 class EmailFrameStylesStore extends MailspringStore {
   _styles?: string;
   _mutationObserver: MutationObserver;
   _configDisposable?: { dispose: () => void };
 
+  // Theme switches need no listener of their own: they rewrite the stylesheets in
+  // <managed-styles>, which the mutation observer already re-reads.
   constructor() {
     super();
-    this._configDisposable = AppEnv.config.onDidChange(EMAIL_RENDER_MODE_KEY, this._findStyles);
+    this._configDisposable = AppEnv.config.onDidChange(ADAPT_EMAILS_KEY, this._findStyles);
   }
 
   styles() {
@@ -17,7 +19,10 @@ class EmailFrameStylesStore extends MailspringStore {
       this._findStyles();
       this._listenToStyles();
     }
-    return this._styles;
+    return {
+      themeStyles: this._styles,
+      renderModeStyles: this._renderModeStyles(),
+    };
   }
 
   _findStyles = () => {
@@ -36,22 +41,28 @@ class EmailFrameStylesStore extends MailspringStore {
       this._styles += `\n${(sheet as HTMLElement).innerText}`;
     }
     this._styles = this._styles.replace(/.ignore-in-parent-frame/g, '');
-    this._styles += this._emailRenderModeOverrideStyles();
     this.trigger();
   };
 
-  _emailRenderModeOverrideStyles() {
-    const mode = AppEnv.config.get(EMAIL_RENDER_MODE_KEY) || 'theme';
-    if (mode === 'light') {
-      return '\nbody, img { filter: none !important; }';
+  /**
+   * The only filter layer on email bodies. Third-party themes' email-frame.less may still
+   * carry the filters of the legacy dark-theme inversion, so filters are reset first (#2850).
+   *
+   * In a dark theme, emails with no backgrounds already blend in (see prepareEmailColors),
+   * and emails whose own `prefers-color-scheme: dark` rules apply are never given a page.
+   * Only white pages of dark text are inverted, which keeps links, the theme's text color,
+   * dark-aware emails and emails designed for a dark page intact. Images are inverted
+   * twice to restore them.
+   */
+  _renderModeStyles() {
+    let css = '\nbody { filter: none !important; }' + '\nimg { filter: none !important; }';
+    if (AppEnv.config.get(ADAPT_EMAILS_KEY) && AppEnv.themes.isActiveThemeDark()) {
+      const page = '#inbox-html-wrapper.has-background:not(.has-light-text)';
+      css +=
+        `\n${page} { filter: invert(100%) hue-rotate(180deg) !important; }` +
+        `\n${page} img { filter: invert(100%) hue-rotate(180deg) !important; }`;
     }
-    if (mode === 'dark') {
-      return (
-        '\nbody { filter: invert(100%) hue-rotate(180deg) !important; color: #111 !important; }' +
-        '\nimg { filter: invert(100%) hue-rotate(180deg) !important; }'
-      );
-    }
-    return '';
+    return css;
   }
 
   _listenToStyles() {
@@ -71,4 +82,5 @@ class EmailFrameStylesStore extends MailspringStore {
   }
 }
 
+export { EmailFrameStylesStore };
 export default new EmailFrameStylesStore();

@@ -184,7 +184,7 @@ export function shouldDisplayAsImage(
   const name = file.filename || file.fileName || file.name || '';
   const size = file.size || file.fileSize || 0;
   const ext = path.extname(name).toLowerCase();
-  const extensions = ['.jpg', '.bmp', '.gif', '.png', '.jpeg'];
+  const extensions = ['.jpg', '.bmp', '.gif', '.png', '.jpeg', '.webp'];
 
   return extensions.includes(ext) && size > 512 && size < 1024 * 1024 * 5;
 }
@@ -322,6 +322,16 @@ export function imageNamed(fullname: string) {
     return _imageCache[ResourcePath][attempt];
   }
   return null;
+}
+
+/** `name`, or "name 1", "name 2" and so on until it's one `taken` doesn't have, ignoring case. */
+export function uniqueName(name: string, taken: string[]) {
+  const used = new Set(taken.map((t) => t.toLowerCase()));
+  let resolved = name;
+  for (let n = 1; used.has(resolved.toLowerCase()); n++) {
+    resolved = `${name} ${n}`;
+  }
+  return resolved;
 }
 
 export function subjectWithPrefix(subject: string, prefix: string) {

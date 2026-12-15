@@ -34,17 +34,22 @@ const util = require('util');
 const fs = require('fs');
 
 // On Linux, writes to process.stdout/stderr use a synchronous fast path when
-// the fd is a pipe. If the reader end of that pipe has gone away (eg. the
-// terminal or launcher that started Mailspring has exited), the write fails
-// with EPIPE and — because there's no 'error' listener on the stream — Node
-// throws it synchronously instead of emitting it. When this happens inside
-// our `uncaughtException` handler (which itself logs via console.error), the
-// thrown EPIPE re-enters the same handler, producing an infinite crash loop.
-// Swallowing EPIPE here lets writes to a dead stdout/stderr silently no-op.
+// the fd is a pipe or a plain file. If the destination goes away or becomes
+// unwritable — the reader end of a pipe exits (EPIPE), or the fd is backed by
+// a filesystem that's read-only or gone (EROFS, seen eg. under snap when a
+// revision's squashfs mount is swapped out from under a running process, or
+// EIO/ENOSPC/EBADF for similar reasons) — the write throws synchronously
+// instead of emitting an event, because there's no 'error' listener on the
+// stream. When this happens inside our `uncaughtException` handler (which
+// itself logs via console.error), the thrown error re-enters the same
+// handler, producing a crash loop. None of these codes are actionable by the
+// app, so swallow them all here and let writes to a dead stdout/stderr
+// silently no-op.
+const IGNORABLE_STREAM_ERROR_CODES = new Set(['EPIPE', 'EROFS', 'EIO', 'ENOSPC', 'EBADF']);
 for (const stream of [process.stdout, process.stderr]) {
   if (stream) {
     stream.on('error', error => {
-      if (error && error.code === 'EPIPE') {
+      if (error && IGNORABLE_STREAM_ERROR_CODES.has(error.code)) {
         return;
       }
       throw error;
@@ -60,6 +65,8 @@ const electronModule = require('electron');
 const { app, session, protocol } = electronModule;
 const path = require('path');
 const os = require('os');
+const { developerToolsAvailable } = require('../developer-tools');
+const { claimSingleInstance } = require('./single-instance');
 
 if (typeof process.setFdLimit === 'function') {
   process.setFdLimit(1024);
@@ -188,14 +195,21 @@ const parseCommandLine = argv => {
     process.stdout.write(`${version}\n`);
     process.exit(0);
   }
-  const devMode = args['dev'] || args['test'];
+  // A packaged build silently ignores both flags rather than letting a release be switched
+  // into development mode from the command line. See developerToolsAvailable().
+  const developerBuild = developerToolsAvailable();
+  const devMode = developerBuild && (args['dev'] || args['test']);
   const logFile = args['log-file'];
-  const specMode = args['test'];
+  const specMode = developerBuild && args['test'];
   const jUnitXmlPath = args['junit-xml'];
   const safeMode = args['safe'];
   const background = args['background'];
   const configDirPath = args['config-dir-path'];
-  const specDirectory = args['spec-directory'];
+  const specDirectory = args['spec-directory'] && path.resolve(args['spec-directory']);
+  if (specDirectory && !fs.existsSync(specDirectory)) {
+    process.stderr.write(`--spec-directory does not exist: ${specDirectory}\n`);
+    process.exit(1);
+  }
   const specFilePattern = args['spec-file-pattern'];
   const showSpecsInWindow = specMode === 'window';
   const resourcePath = path.normalize(path.resolve(path.dirname(path.dirname(__dirname))));
@@ -320,18 +334,26 @@ const start = () => {
   }
 
 
-  if (protocol && typeof protocol.registerSchemesAsPrivileged === 'function') {
-    protocol.registerSchemesAsPrivileged([
-      {
-        scheme: 'mailspring',
-        privileges: {
-          secure: true,
-          supportFetchAPI: true,
-          corsEnabled: true,
-        }
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: 'mailspring',
+      privileges: {
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
       }
-    ]);
-  }
+    },
+    {
+      // Sandboxed Views; served per-session by view-sessions.ts. `standard` gives each
+      // View its own origin (mailspring-view://<viewId>/) so its storage is isolated.
+      scheme: 'mailspring-view',
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+      }
+    }
+  ])
 
   if (handleStartupEventWithSquirrel()) {
     return;
@@ -371,6 +393,11 @@ const start = () => {
     app.commandLine.appendSwitch('js-flags', '--harmony');
   }
 
+  // Since Chromium 146 (Electron 41), spellcheck ignores edits made by script, to stop pages
+  // probing the user's dictionary (crbug.com/415712674, chromium 291d50cbac). Slate inserts
+  // every keystroke itself, so without this the composer body is never spellchecked.
+  app.commandLine.appendSwitch('enable-features', 'UnrestrictSpellingAndGrammarForTesting');
+
   const options = parseCommandLine(process.argv);
   global.errorLogger = setupErrorLogger(options);
   const configDirPath = setupConfigDir(options);
@@ -385,26 +412,25 @@ const start = () => {
     }
   }
 
-  if (app && !options.devMode) {
-    if (typeof app.requestSingleInstanceLock === 'function') {
-      const gotTheLock = app.requestSingleInstanceLock();
+  if (!options.devMode) {
+    const gotTheLock = claimSingleInstance(app, process.argv, argv => {
+      global.application.handleLaunchOptions(parseCommandLine(argv));
+    });
 
-      if (!gotTheLock) {
-        console.log('Exiting because another instance of the app is already running.');
-        if (typeof app.exit === 'function') {
-          app.exit(1);
-        }
-        return;
-      }
-
-      app.on('second-instance', (event, commandLine, workingDirectory) => {
-        const otherOpts = parseCommandLine(commandLine);
-        global.application.handleLaunchOptions(otherOpts);
-      });
+    if (!gotTheLock) {
+      console.log('Exiting because another instance of the app is already running.');
+      app.exit(1);
+      return;
     }
   }
 
   setupCompileCache(configDirPath, options.devMode);
+
+  // Must precede `ready`: disableHardwareAcceleration() has no effect afterward.
+  require('./hardware-acceleration-recovery').applyPersistentSoftwareRendering(
+    app,
+    configDirPath
+  );
 
   const onOpenFileBeforeReady = (event, file) => {
     event.preventDefault();

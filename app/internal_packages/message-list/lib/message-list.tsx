@@ -16,6 +16,8 @@ import {
   EmlUtils,
   SearchableComponentStore,
   SearchableComponentMaker,
+  DragDropTypes,
+  CanvasUtils,
 } from 'mailspring-exports';
 
 import {
@@ -150,29 +152,12 @@ class MessageList extends React.Component<Record<string, unknown>, MessageListSt
     if (!message || !this.state.currentThread) {
       return;
     }
-    const pathModule = require('path');
-    const fs = require('fs');
-
-    // Use a unique subdirectory per operation so concurrent forwards don't
-    // race on the same file. The basename stays "Forwarded Message.eml" so
-    // the attachment has a clean display name.
-    const tempDir = pathModule.join(
-      require('@electron/remote').app.getPath('temp'),
-      `mailspring-fwd-${message.id}`
-    );
-    fs.mkdirSync(tempDir, { recursive: true });
-    const tempPath = pathModule.join(tempDir, 'Forwarded Message.eml');
-
-    const task = new GetMessageRFC2822Task({
-      messageId: message.id,
-      accountId: message.accountId,
-      filepath: tempPath,
+    const staged = await EmlUtils.stageMessageAsEml(message, {
+      filename: 'Forwarded Message.eml',
     });
-    Actions.queueTask(task);
-    await TaskQueue.waitForPerformRemote(task);
 
-    // Verify the file was actually written before creating a draft
-    if (!fs.existsSync(tempPath)) {
+    // The fetch is remote and can fail without writing anything
+    if (!staged) {
       AppEnv.showErrorDialog(
         localized('Could not download the original message. Please try again.')
       );
@@ -191,9 +176,10 @@ class MessageList extends React.Component<Record<string, unknown>, MessageListSt
     await TaskQueue.waitForPerformLocal(syncTask);
 
     Actions.addAttachment({
-      filePath: tempPath,
+      filePath: staged.filePath,
       headerMessageId: draft.headerMessageId,
       onCreated: () => {
+        EmlUtils.discardStagedEml(staged.filePath);
         Actions.composePopoutDraft(draft.headerMessageId);
       },
     });
@@ -516,6 +502,20 @@ class MessageList extends React.Component<Record<string, unknown>, MessageListSt
     };
   }
 
+  // Dragging the subject drags the open thread, in the same format as thread-list rows, so it
+  // can be dropped anywhere a thread can (folders, labels, the Views authoring panel).
+  _onSubjectDragStart = (event: React.DragEvent) => {
+    const thread = this.state.currentThread;
+    if (!thread) return;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setDragImage(CanvasUtils.canvasForDragging('threads', 1), 10, 10);
+    event.dataTransfer.setData(
+      DragDropTypes.ThreadsDragType,
+      JSON.stringify({ threadIds: [thread.id], accountIds: [thread.accountId] })
+    );
+    event.dataTransfer.setData(`${DragDropTypes.AccountsDragTypePrefix}${thread.accountId}`, '1');
+  };
+
   _renderSubject() {
     let subject = this.state.currentThread.subject;
     if (!subject || subject.length === 0) {
@@ -526,7 +526,12 @@ class MessageList extends React.Component<Record<string, unknown>, MessageListSt
       <header className="message-subject-wrap">
         <MailImportantIcon thread={this.state.currentThread} />
         <div style={{ flex: 1 }}>
-          <span className="message-subject" onContextMenu={() => _onSubjectContextMenu()}>
+          <span
+            className="message-subject"
+            draggable
+            onDragStart={this._onSubjectDragStart}
+            onContextMenu={() => _onSubjectContextMenu()}
+          >
             {subject}
           </span>
           <MailLabelSet

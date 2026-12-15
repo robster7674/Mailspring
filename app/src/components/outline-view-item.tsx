@@ -59,6 +59,8 @@ type OutlineViewItemState = {
  * count.
  * @param {CounterStyles} props.item.counterStyle - One of the possible
  * CounterStyles
+ * @param {object} props.item.status - Mark shown at the end of the item. Its label is the
+ * mark's tooltip, and screen readers read it after the item's name.
  * @param {string} props.item.inputPlaceholder - Placehodler to use when editing
  * item
  * @param {boolean} props.item.collapsed - Whether the OutlineViewItem is collapsed or
@@ -176,7 +178,8 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
       this.props.item.onEdited != null ||
       this.props.item.onExport != null ||
       this.props.item.onExportMbox != null ||
-      this.props.item.onCreateChild != null
+      this.props.item.onCreateChild != null ||
+      this.props.item.onMarkAllAsRead != null
     );
   };
 
@@ -271,54 +274,49 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
     const item = this.props.item;
     const contextMenuLabel = item.contextMenuLabel || item.name;
     const { Menu, MenuItem } = require('@electron/remote');
-    const menu = new Menu();
+    const isLabel = contextMenuLabel.toLowerCase() === 'label';
 
-    if (this.props.item.onEdited) {
-      menu.append(
-        new MenuItem({
-          label: `${localized(`Rename`)} ${contextMenuLabel}`,
-          click: this._onEdit,
-        })
-      );
-    }
-
-    if (this.props.item.onDelete) {
-      menu.append(
-        new MenuItem({
-          label: `${localized(`Delete`)} ${contextMenuLabel}`,
-          click: this._onDelete,
-        })
-      );
-    }
-
-    if (this.props.item.onCreateChild) {
-      const isLabel = contextMenuLabel.toLowerCase() === 'label';
-      menu.append(
-        new MenuItem({
+    // Groups: act on contents, organize the folder itself (destructive last), export.
+    const groups: { label: string; click: () => void }[][] = [
+      [
+        item.onMarkAllAsRead && {
+          label: localized('Mark All as Read'),
+          click: () => this._runCallback('onMarkAllAsRead'),
+        },
+      ],
+      [
+        item.onCreateChild && {
           label: isLabel ? localized(`New Sublabel...`) : localized(`New Subfolder...`),
           click: this._onCreateChildTriggered,
-        })
-      );
-    }
-
-    if (this.props.item.onExport) {
-      menu.append(
-        new MenuItem({
+        },
+        item.onEdited && {
+          label: `${localized(`Rename`)} ${contextMenuLabel}`,
+          click: this._onEdit,
+        },
+        item.onDelete && {
+          label: `${localized(`Delete`)} ${contextMenuLabel}`,
+          click: this._onDelete,
+        },
+      ],
+      [
+        item.onExport && {
           label: localized(`Export folder as .eml files...`),
           click: () => this._runCallback('onExport'),
-        })
-      );
-    }
-
-    if (this.props.item.onExportMbox) {
-      menu.append(
-        new MenuItem({
+        },
+        item.onExportMbox && {
           label: localized(`Export folder as .mbox file...`),
           click: () => this._runCallback('onExportMbox'),
-        })
-      );
-    }
+        },
+      ],
+    ];
 
+    const menu = new Menu();
+    for (const group of groups) {
+      const entries = group.filter(Boolean);
+      if (entries.length === 0) continue;
+      if (menu.items.length > 0) menu.append(new MenuItem({ type: 'separator' }));
+      entries.forEach((entry) => menu.append(new MenuItem(entry)));
+    }
     return menu;
   };
 
@@ -359,7 +357,7 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
             {item.count}
           </div>
         )}
-        {item.iconName && (
+        {item.iconName ? (
           <div className="icon">
             <RetinaImg
               name={item.iconName}
@@ -367,6 +365,8 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
               mode={RetinaImg.Mode.ContentIsMask}
             />
           </div>
+        ) : (
+          item.icon && <div className="icon">{item.icon}</div>
         )}
         {state.editing ? (
           <input
@@ -383,6 +383,11 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
         ) : (
           <div className="name" title={item.name}>
             {item.name}
+          </div>
+        )}
+        {item.status && (
+          <div className="item-status" title={item.status.label}>
+            {item.status.icon}
           </div>
         )}
         {this._shouldShowContextMenu() && !state.editing && this.props.item.onEdited && (
@@ -450,9 +455,9 @@ class OutlineViewItem extends Component<OutlineViewItemProps, OutlineViewItemSta
         aria-expanded={
           hasChildren || showAsExpanded ? !(item.collapsed && !showAsExpanded) : undefined
         }
-        aria-label={
-          this.props.sectionTitle ? `${this.props.sectionTitle}, ${item.name}` : item.name
-        }
+        aria-label={[this.props.sectionTitle, item.name, item.status?.label]
+          .filter(Boolean)
+          .join(', ')}
         tabIndex={item.selected || this.props.isFirst ? 0 : -1}
       >
         <span className={containerClasses}>

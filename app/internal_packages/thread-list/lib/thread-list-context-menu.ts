@@ -6,7 +6,8 @@ import {
   Message,
   TaskFactory,
   DatabaseStore,
-  FocusedPerspectiveStore,
+  MailboxPerspective,
+  CategoryStore,
   GetMessageRFC2822Task,
   SyncbackDraftTask,
   DraftFactory,
@@ -22,14 +23,36 @@ type TemplateItem =
     }
   | { type: 'separator' };
 
+const isInbox = (thread: Thread) => thread.categories.some((c) => c.role === 'inbox');
+
+/**
+ * The standard menu for one or more threads. `perspective` is the mailbox the threads are
+ * listed in. Without one (Views, which list threads from anywhere), Archive and Trash are
+ * offered from the threads' own folders and their tasks move every placement rather than
+ * scoping the move to a source folder.
+ */
 export default class ThreadListContextMenu {
   threadIds: string[];
   accountIds: string[];
   threads?: Thread[];
+  perspective: MailboxPerspective | null;
+  source: string;
 
-  constructor({ threadIds = [], accountIds = [] }) {
+  constructor({
+    threadIds = [],
+    accountIds = [],
+    perspective = null,
+    source = 'Context Menu: Thread List',
+  }: {
+    threadIds: string[];
+    accountIds: string[];
+    perspective?: MailboxPerspective | null;
+    source?: string;
+  }) {
     this.threadIds = threadIds;
     this.accountIds = accountIds;
+    this.perspective = perspective;
+    this.source = source;
   }
 
   menuItemTemplate() {
@@ -76,6 +99,9 @@ export default class ThreadListContextMenu {
     }
     const first = this.threads[0];
     const from = first.participants.find((p) => !p.isMe()) || first.participants[0];
+    if (!from) {
+      return null;
+    }
 
     return {
       label: localized(`Search for`) + ' ' + from.email,
@@ -165,35 +191,17 @@ export default class ThreadListContextMenu {
       label: localized('Forward as Attachment'),
       click: async () => {
         const thread = this.threads[0];
-        const messages = await DatabaseStore.findAll<Message>(Message, { threadId: thread.id })
-          .order(Message.attributes.date.descending())
-          .limit(1);
-        if (!messages.length) return;
-
-        const message = messages[0];
-        const pathModule = require('path');
-        const fs = require('fs');
-        const tempDir = pathModule.join(
-          require('@electron/remote').app.getPath('temp'),
-          `mailspring-fwd-${message.id}`
-        );
-        fs.mkdirSync(tempDir, { recursive: true });
-        const tempPath = pathModule.join(tempDir, 'Forwarded Message.eml');
-
-        const task = new GetMessageRFC2822Task({
-          messageId: message.id,
-          accountId: message.accountId,
-          filepath: tempPath,
+        const staged = await EmlUtils.stageThreadAsEml(thread.id, {
+          filename: 'Forwarded Message.eml',
         });
-        Actions.queueTask(task);
-        await TaskQueue.waitForPerformRemote(task);
 
-        if (!fs.existsSync(tempPath)) {
+        if (!staged) {
           AppEnv.showErrorDialog(
             localized('Could not download the original message. Please try again.')
           );
           return;
         }
+        const { message, filePath } = staged;
 
         const account = AccountStore.accountForId(message.accountId);
         const draft = await DraftFactory.createDraft({
@@ -207,9 +215,10 @@ export default class ThreadListContextMenu {
         await TaskQueue.waitForPerformLocal(syncTask);
 
         Actions.addAttachment({
-          filePath: tempPath,
+          filePath,
           headerMessageId: draft.headerMessageId,
           onCreated: () => {
+            EmlUtils.discardStagedEml(filePath);
             Actions.composePopoutDraft(draft.headerMessageId);
           },
         });
@@ -218,8 +227,11 @@ export default class ThreadListContextMenu {
   }
 
   archiveItem(): TemplateItem | null {
-    const perspective = FocusedPerspectiveStore.current();
-    const allowed = perspective.canArchiveThreads(this.threads);
+    const { perspective } = this;
+    const allowed = perspective
+      ? perspective.canArchiveThreads(this.threads)
+      : this.threads.some(isInbox) &&
+        AccountStore.accountsForItems(this.threads).every((acc) => acc.canArchiveThreads());
     if (!allowed) {
       return null;
     }
@@ -227,8 +239,9 @@ export default class ThreadListContextMenu {
       label: localized('Archive'),
       click: () => {
         const tasks = TaskFactory.tasksForArchiving({
-          source: 'Context Menu: Thread List',
+          source: this.source,
           threads: this.threads,
+          perspective,
         });
         Actions.queueTasks(tasks);
       },
@@ -236,8 +249,13 @@ export default class ThreadListContextMenu {
   }
 
   trashItem(): TemplateItem | null {
-    const perspective = FocusedPerspectiveStore.current();
-    const allowed = perspective.canMoveThreadsTo(this.threads, 'trash');
+    const { perspective } = this;
+    const allowed = perspective
+      ? perspective.canMoveThreadsTo(this.threads, 'trash')
+      : !this.threads.every((t) => t.categories.some((c) => c.role === 'trash')) &&
+        AccountStore.accountsForItems(this.threads).every(
+          (acc) => CategoryStore.getCategoryByRole(acc, 'trash') !== null
+        );
     if (!allowed) {
       return null;
     }
@@ -245,7 +263,7 @@ export default class ThreadListContextMenu {
       label: localized('Trash'),
       click: () => {
         const tasks = TaskFactory.tasksForMovingToTrash({
-          source: 'Context Menu: Thread List',
+          source: this.source,
           threads: this.threads,
         });
         Actions.queueTasks(tasks);
@@ -262,7 +280,7 @@ export default class ThreadListContextMenu {
       click: () => {
         Actions.queueTask(
           TaskFactory.taskForInvertingUnread({
-            source: 'Context Menu: Thread List',
+            source: this.source,
             threads: this.threads,
           })
         );
@@ -280,11 +298,11 @@ export default class ThreadListContextMenu {
         Actions.queueTasks(
           allInSpam
             ? TaskFactory.tasksForMarkingNotSpam({
-                source: 'Context Menu: Thread List',
+                source: this.source,
                 threads: this.threads,
               })
             : TaskFactory.tasksForMarkingAsSpam({
-                source: 'Context Menu: Thread List',
+                source: this.source,
                 threads: this.threads,
               })
         );
@@ -305,7 +323,7 @@ export default class ThreadListContextMenu {
       click: () => {
         Actions.queueTask(
           TaskFactory.taskForInvertingStarred({
-            source: 'Context Menu: Thread List',
+            source: this.source,
             threads: this.threads,
           })
         );
@@ -340,9 +358,7 @@ export default class ThreadListContextMenu {
       click: async () => {
         if (this.threadIds.length === 1) {
           const thread = this.threads[0];
-          const messages = await DatabaseStore.findAll<Message>(Message, { threadId: thread.id })
-            .order(Message.attributes.date.descending())
-            .limit(1);
+          const messages = await EmlUtils.newestExportableMessagesForThreadIds([thread.id]);
           if (!messages.length) return;
 
           const message = messages[0];
@@ -369,15 +385,11 @@ export default class ThreadListContextMenu {
               const outputDir = selected[0];
               const path = require('path');
 
-              for (const thread of this.threads) {
-                const messages = await DatabaseStore.findAll<Message>(Message, {
-                  threadId: thread.id,
-                })
-                  .order(Message.attributes.date.descending())
-                  .limit(1);
-                if (!messages.length) continue;
+              const messages = await EmlUtils.newestExportableMessagesForThreadIds(
+                this.threads.map((t) => t.id)
+              );
 
-                const message = messages[0];
+              for (const message of messages) {
                 const filename = EmlUtils.defaultEmlFilename(message.subject);
 
                 const task = new GetMessageRFC2822Task({
@@ -394,9 +406,12 @@ export default class ThreadListContextMenu {
     };
   }
 
-  displayMenu() {
+  /** Pops the menu at `position` (window coordinates), or at the cursor. */
+  displayMenu(position?: { x: number; y: number }) {
     this.menuItemTemplate().then((template) => {
-      require('@electron/remote').Menu.buildFromTemplate(template).popup({});
+      require('@electron/remote')
+        .Menu.buildFromTemplate(template)
+        .popup(position ? { x: Math.round(position.x), y: Math.round(position.y) } : {});
     });
   }
 }

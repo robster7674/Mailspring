@@ -5,6 +5,7 @@
  * Full docs: https://github.com/decaffeinate/decaffeinate/blob/master/docs/suggestions.md
  */
 import { BrowserWindow, Menu, app } from 'electron';
+import { developerToolsAvailable } from '../developer-tools';
 const Utils = require('../flux/models/utils');
 const { localized } = require('../intl');
 
@@ -156,7 +157,7 @@ export default class ApplicationMenu {
 
     const windows = global.application.windowManager.getOpenWindows();
     const windowsItems = windows
-      .filter((w) => w.windowType !== 'default' && w.windowType !== 'contacts')
+      .filter((w) => w.windowType !== 'default')
       .map((w) => ({
         label: w.loadSettings().title || 'Window',
         click() {
@@ -249,13 +250,17 @@ export default class ApplicationMenu {
             click: () =>
               BrowserWindow.getFocusedWindow() && BrowserWindow.getFocusedWindow().close(),
           },
-          {
-            label: localized('Toggle Dev Tools'),
-            accelerator: 'CmdOrCtrl+Alt+I',
-            click: () =>
-              BrowserWindow.getFocusedWindow() &&
-              BrowserWindow.getFocusedWindow().webContents.toggleDevTools(),
-          },
+          ...(developerToolsAvailable()
+            ? [
+                {
+                  label: localized('Toggle Dev Tools'),
+                  accelerator: 'CmdOrCtrl+Alt+I',
+                  click: () =>
+                    BrowserWindow.getFocusedWindow() &&
+                    BrowserWindow.getFocusedWindow().webContents.toggleDevTools(),
+                },
+              ]
+            : []),
           {
             label: localized('Quit'),
             accelerator: 'CmdOrCtrl+Q',
@@ -307,7 +312,16 @@ export default class ApplicationMenu {
   // Returns a String containing the keystroke in a format that can be interpreted
   //   by Electron to provide nice icons where available.
   acceleratorForCommand(command: string, keystrokesByCommand: Record<string, string[]>) {
-    let firstKeystroke = keystrokesByCommand[command] && keystrokesByCommand[command][0];
+    // Outlook binds quit to ["command+q", "alt+f4"] so that Cmd+Q survives on macOS
+    // while ctrl+q is free for mark-as-read elsewhere. On Windows and Linux a
+    // `command` keystroke is the Super/Win key, so prefer a native keystroke for
+    // the menu and only fall back to it when nothing else is bound.
+    const keystrokes = keystrokesByCommand[command] || [];
+    const native =
+      process.platform === 'darwin'
+        ? keystrokes
+        : keystrokes.filter((keystroke) => !/\b(command|meta)\b/.test(keystroke));
+    let firstKeystroke = native[0] || keystrokes[0];
     if (!firstKeystroke) {
       return null;
     }

@@ -6,6 +6,55 @@ import { Emitter, Disposable } from 'event-kit';
 
 let suspended = false;
 const templateConfigKey = 'core.keymapTemplate';
+const singleKeysConfigKey = 'core.keymapSingleKeys';
+
+/** A keystroke's modifiers and key, read as Mousetrap's _keysFromString reads "+" and "mod++". */
+export const keysFromKeystroke = (keystroke: string) =>
+  keystroke === '+' ? ['+'] : keystroke.replace(/\+{2}/g, '+plus').split('+');
+
+/** A blank file has no bindings, like a missing one. */
+export const parseKeymapText = (text: string): { [command: string]: string | string[] } => {
+  if (text.trim() === '') return {};
+  const keymap = JSON.parse(text);
+  if (!keymap || typeof keymap !== 'object' || Array.isArray(keymap)) {
+    throw new Error('A keymap file holds one object of commands and their keys.');
+  }
+  return keymap;
+};
+
+/**
+ * Whether every keystroke of a binding is a character typed without Ctrl, Alt or Cmd ("e",
+ * "shift+3", "g i"). WCAG 2.1.4 asks that these can be turned off: someone dictating "e" would
+ * otherwise archive a message.
+ */
+export const isCharacterKeyShortcut = (keystrokes: string) =>
+  keystrokes.split(' ').every((keystroke) => {
+    const parts = keysFromKeystroke(keystroke);
+    const key = parts.pop();
+    return parts.every((modifier) => modifier === 'shift') && (key.length === 1 || key === 'space');
+  });
+
+// Bindings are resolved base → template → package regardless of the order the
+// files were loaded in. Base files layer additively. A template (Gmail, Outlook,
+// ...) replaces the base bindings of each command it defines, which is what lets
+// Outlook free ctrl+q from application:quit on Windows; the cost is that a
+// template must restate every base keystroke it wants to keep (up/down
+// alongside j/k, enter alongside o, ...), and keymap-templates-spec fails if one
+// is dropped without being listed there as intentional. Package keymaps are
+// added on top so a template can't strip mod+enter from composer:send-message,
+// unless it lists the command with no keys, as the None template does.
+type KeymapLayer = 'base' | 'template' | 'package';
+const layerOrder: KeymapLayer[] = ['base', 'template', 'package'];
+
+interface KeymapLoadOptions {
+  layer?: KeymapLayer;
+}
+
+// Mousetrap understands mod, but keeps mod+u and ctrl+u as separate callbacks.
+// Our stopCallback skips the second after the first stops propagation, so merge
+// platform aliases before registering callbacks and collecting their commands.
+const normalizePlatformKeystrokes = (keystrokes: string) =>
+  keystrokes.replace(/\bmod\b/g, process.platform === 'darwin' ? 'command' : 'ctrl');
 
 /*
 By default, Mousetrap stops all hotkeys within text inputs. Override this to
@@ -72,22 +121,30 @@ class KeymapFile {
   _disposable = null;
   _path: string;
   _manager: KeymapManager;
+  _layer: KeymapLayer;
 
-  constructor(manager: KeymapManager, filePath: string) {
+  constructor(
+    manager: KeymapManager,
+    filePath: string,
+    { layer = 'package' }: KeymapLoadOptions = {}
+  ) {
     this._manager = manager;
     this._path = filePath;
+    this._layer = layer;
   }
 
   load = () => {
     let keymaps = null;
     try {
-      keymaps = JSON.parse(fs.readFileSync(this._path).toString());
+      keymaps = parseKeymapText(fs.readFileSync(this._path).toString());
     } catch (e) {
-      if (e.code === 'ENOENT') {
+      if (e.code !== 'ENOENT') {
+        console.error(e);
+        // The bindings stay as they were; the reload tells the Shortcuts page to show the file is broken.
+        this._manager.keymapCacheInvalidated();
         return;
       }
-      console.error(e);
-      return;
+      keymaps = {};
     }
 
     this._bindings = {};
@@ -96,9 +153,10 @@ class KeymapFile {
       if (!(keystrokesArray instanceof Array)) {
         keystrokesArray = [keystrokesArray];
       }
+      // An empty list is a command with no keys, which overrides the layers below it.
+      this._bindings[command] = [];
       for (const keystrokes of keystrokesArray) {
         this._manager.ensureKeystrokesRegistered(keystrokes);
-        this._bindings[command] = this._bindings[command] || [];
         this._bindings[command].push(keystrokes);
       }
     });
@@ -107,7 +165,16 @@ class KeymapFile {
 
   watch() {
     try {
-      fs.watch(this._path, this.load);
+      const realPath = fs.realpathSync(this._path);
+      const watcher = fs.watch(path.dirname(realPath), (_eventType, filename) => {
+        if (!filename || filename === path.basename(realPath)) this.load();
+      });
+      // On Windows, deleting the watched folder emits EPERM, as Reset Accounts and Settings
+      // does; unhandled, it would be an uncaught exception in every window.
+      watcher.on('error', (err) => {
+        console.warn(`Stopped watching your keymap file for changes: ${err.toString()}`);
+        watcher.close();
+      });
     } catch (err) {
       // usually an ENOSPC error
       console.warn(`Unable to watch your keymap file for changes: ${err.toString()}`);
@@ -116,6 +183,10 @@ class KeymapFile {
 
   bindings() {
     return this._bindings;
+  }
+
+  layer() {
+    return this._layer;
   }
 }
 
@@ -127,8 +198,13 @@ export default class KeymapManager {
   resourcePath: string;
   userKeymap?: KeymapFile;
   _unobserveTemplate?: Disposable;
+  _unobserveSingleKeys?: Disposable;
   _removeTemplate?: Disposable;
   _bindingsCache: any;
+  /** _bindingsCache without the single-key shortcuts while those are turned off. */
+  _activeBindingsCache: { [command: string]: string[] } = {};
+  /** Each command's keys from the base, template and package keymaps, before the user's. */
+  _defaultBindingsCache: { [command: string]: string[] } = {};
   _commandsCache: any;
   _altKeyDown = false;
   _altKeyTimer: NodeJS.Timeout = null;
@@ -177,7 +253,7 @@ export default class KeymapManager {
   }
 
   suspendAllKeymaps() {
-    AppEnv.menu.sendToBrowserProcess(AppEnv.menu.template, {});
+    AppEnv.menu.sendToBrowserProcess(AppEnv.menu.visibleTemplate(), {});
     suspended = true;
   }
 
@@ -188,14 +264,22 @@ export default class KeymapManager {
 
   loadKeymaps = () => {
     // Load the base keymap and the base.platform keymap
-    this.loadKeymap(path.join(this.resourcePath, 'keymaps', 'base.json'));
-    this.loadKeymap(path.join(this.resourcePath, 'keymaps', `base-${process.platform}.json`));
+    this.loadKeymap(path.join(this.resourcePath, 'keymaps', 'base.json'), { layer: 'base' });
+    this.loadKeymap(path.join(this.resourcePath, 'keymaps', `base-${process.platform}.json`), {
+      layer: 'base',
+    });
 
     // Load the template keymap (Gmail, Mail.app, etc.) the user has chosen
     if (this._unobserveTemplate) {
       this._unobserveTemplate.dispose();
     }
     this._unobserveTemplate = AppEnv.config.observe(templateConfigKey, this.loadTemplateKeymap);
+    if (this._unobserveSingleKeys) {
+      this._unobserveSingleKeys.dispose();
+    }
+    this._unobserveSingleKeys = AppEnv.config.onDidChange(singleKeysConfigKey, () =>
+      this.keymapCacheInvalidated()
+    );
 
     const userKeymapPath = this.getUserKeymapPath();
     if (!fs.existsSync(userKeymapPath)) {
@@ -219,12 +303,12 @@ export default class KeymapManager {
         'templates',
         `${templateFile}.json`
       );
-      this._removeTemplate = this.loadKeymap(templateKeymapPath);
+      this._removeTemplate = this.loadKeymap(templateKeymapPath, { layer: 'template' });
     }
   };
 
-  loadKeymap(filePath: string) {
-    const file = new KeymapFile(this, filePath);
+  loadKeymap(filePath: string, { layer = 'package' }: KeymapLoadOptions = {}) {
+    const file = new KeymapFile(this, filePath, { layer });
     this._files.push(file);
     file.load();
 
@@ -235,13 +319,19 @@ export default class KeymapManager {
   }
 
   ensureKeystrokesRegistered(keystrokes: string) {
-    if (this._registered[keystrokes]) {
+    const platformKeystrokes = normalizePlatformKeystrokes(keystrokes);
+    if (this._registered[platformKeystrokes]) {
       return;
     }
-    this._registered[keystrokes] = true;
+    this._registered[platformKeystrokes] = true;
 
-    mousetrap.bind(keystrokes, () => {
-      for (const command of this._commandsCache[keystrokes] || []) {
+    mousetrap.bind(platformKeystrokes, () => {
+      const commands = this._commandsCache[platformKeystrokes] || [];
+      if (commands.length === 0) {
+        return;
+      }
+
+      for (const command of commands) {
         if (command.startsWith('application:')) {
           ipcRenderer.send('command', command);
         } else {
@@ -255,13 +345,25 @@ export default class KeymapManager {
   keymapCacheInvalidated() {
     this._bindingsCache = {};
 
-    for (const file of this._files) {
+    const files = layerOrder.flatMap((layer) => this._files.filter((f) => f.layer() === layer));
+    const unboundByTemplate = new Set<string>();
+    for (const file of files) {
       const fileBindings = file.bindings();
       for (const command of Object.keys(fileBindings)) {
         const keystrokesArray = fileBindings[command];
-        this._bindingsCache[command] = (this._bindingsCache[command] || []).concat(keystrokesArray);
+        if (file.layer() === 'template') {
+          this._bindingsCache[command] = keystrokesArray.slice();
+          if (keystrokesArray.length === 0) {
+            unboundByTemplate.add(command);
+          }
+        } else if (!unboundByTemplate.has(command)) {
+          this._bindingsCache[command] = (this._bindingsCache[command] || []).concat(
+            keystrokesArray
+          );
+        }
       }
     }
+    this._defaultBindingsCache = { ...this._bindingsCache };
     if (this.userKeymap) {
       const userBindings = this.userKeymap.bindings();
       for (const command of Object.keys(userBindings)) {
@@ -269,14 +371,23 @@ export default class KeymapManager {
       }
     }
 
-    this._commandsCache = {};
+    const singleKeys = AppEnv.config.get(singleKeysConfigKey);
+    this._activeBindingsCache = {};
     for (const command of Object.keys(this._bindingsCache)) {
-      for (const keystrokes of this._bindingsCache[command]) {
-        if (!this._commandsCache[keystrokes]) {
-          this._commandsCache[keystrokes] = [];
+      this._activeBindingsCache[command] = singleKeys
+        ? this._bindingsCache[command]
+        : this._bindingsCache[command].filter((k: string) => !isCharacterKeyShortcut(k));
+    }
+
+    this._commandsCache = {};
+    for (const command of Object.keys(this._activeBindingsCache)) {
+      for (const keystrokes of this._activeBindingsCache[command]) {
+        const platformKeystrokes = normalizePlatformKeystrokes(keystrokes);
+        if (!this._commandsCache[platformKeystrokes]) {
+          this._commandsCache[platformKeystrokes] = [];
         }
-        if (!this._commandsCache[keystrokes].includes(command)) {
-          this._commandsCache[keystrokes].push(command);
+        if (!this._commandsCache[platformKeystrokes].includes(command)) {
+          this._commandsCache[platformKeystrokes].push(command);
         }
       }
     }
@@ -292,7 +403,20 @@ export default class KeymapManager {
     return this._bindingsCache;
   }
 
+  isCharacterKeyShortcut(keystrokes: string) {
+    return isCharacterKeyShortcut(keystrokes);
+  }
+
+  /** The keys that run commands now: getBindingsForAllCommands less any turned-off single keys. */
+  getActiveBindingsForAllCommands() {
+    return this._activeBindingsCache;
+  }
+
   getBindingsForCommand(command: string) {
     return this._bindingsCache[command] || [];
+  }
+
+  getDefaultBindingsForCommand(command: string): string[] {
+    return this._defaultBindingsCache[command] || [];
   }
 }

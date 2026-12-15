@@ -1,5 +1,6 @@
+import * as Immutable from 'immutable';
 import MailspringStore from 'mailspring-store';
-import { Editor, Value, Block } from 'slate';
+import { Editor, Value, Block, Text } from 'slate';
 
 import RegExpUtils from '../../regexp-utils';
 import { localized } from '../../intl';
@@ -86,8 +87,14 @@ function hotwireDraftBodyState(draft: any, session: DraftEditingSession): Messag
             }
           }
 
+          // Note: an empty block must still contain a Text node — a block with zero
+          // children leaves the document in a state Slate can't compute a selection
+          // range over (moveToRangeOfDocument crashes on Point.moveToStartOfNode).
           edits = edits
-            .replaceNodeByKey(first.key, Block.create({ type: 'div' }))
+            .replaceNodeByKey(
+              first.key,
+              Block.create({ type: 'div', nodes: Immutable.List([Text.create('')]) })
+            )
             .moveToRangeOfDocument()
             .insertFragment(inHTMLEditorValue.document);
 
@@ -254,10 +261,37 @@ export class DraftEditingSession extends MailspringStore {
     this._mountedEditor = editor;
   }
 
+  // Public: Brings the draft's body up to date with the mounted editor. Slate applies an edit to
+  // the editor's value at once but reports it through onChange, which feeds this session, a
+  // microtask later; a send reads the body right after an inline image is inserted.
+  applyMountedEditorValue() {
+    const value = this._mountedEditor?.value;
+    if (value && this._draft && value !== this._draft.bodyEditorState) {
+      this.changes.add({ bodyEditorState: value });
+    }
+  }
+
+  // ensureCorrectAccount cannot send from an address that matches no account or
+  // alias, eg: a draft synced from another client, or an alias since removed.
+  hasSendableFromAddress() {
+    const from = this._draft?.from[0];
+    return !!(from && AccountStore.accountForEmail(from.email));
+  }
+
+  static unsendableFromAddressMessage() {
+    return localized(
+      'The From address is not one of your accounts or aliases. Choose a From address and try again.'
+    );
+  }
+
   validateDraftForSending() {
     const miscWarnings = [];
     const miscErrors = [];
     const hasAttachment = this._draft.files && this._draft.files.length > 0;
+
+    if (!this.hasSendableFromAddress()) {
+      miscErrors.push(DraftEditingSession.unsendableFromAddressMessage());
+    }
 
     if (this._draft.subject.length === 0) {
       miscWarnings.push(localized('The subject field is blank.'));
@@ -416,6 +450,9 @@ export class DraftEditingSession extends MailspringStore {
           files: draft.files,
           replyTo: draft.replyTo,
           subject: draft.subject,
+          // Carry over plugin metadata (open/link tracking, send-later) so toggles the
+          // user enabled aren't silently reset when the draft moves between accounts.
+          pluginMetadata: draft.pluginMetadata,
           headerMessageId: draft.headerMessageId,
           accountId: account.id,
           unread: false,
