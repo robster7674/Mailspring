@@ -11,8 +11,9 @@ jobs:
 
     steps:
       # The mailsync submodule points at robster7674/Mailspring-Sync, whose commits have no
-      # prebuilt binary on Mailspring's S3. With the submodule present, postinstall skips that
-      # download; the specs never start mailsync.
+      # prebuilt binary on Mailspring's S3, so mailsync is built from it below. (With the
+      # submodule present, postinstall doesn't try to download one.) The app runs
+      # `mailsync --mode migrate` at launch, and without a binary it waits on a dialog.
       - uses: actions/checkout@v7
         with:
           submodules: true
@@ -29,6 +30,23 @@ jobs:
             sudo apt-get update -y -o Acquire::Retries=3
             sudo apt-get install -y -o Acquire::Retries=3 $packages
           fi
+
+      - name: Install mailsync build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -y -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 \
+            autoconf automake build-essential clang cmake libtool pkg-config \
+            libc-ares-dev libctemplate-dev libcurl4-openssl-dev libglib2.0-dev \
+            libicu-dev liblzma-dev libsasl2-dev libsasl2-modules libssl-dev \
+            libtidy-dev libxml2-dev uuid-dev
+
+      - name: Build mailsync
+        run: |
+          # build.sh expects OpenSSL at /opt/openssl; on stock runners it's at /usr.
+          sudo ln -sf /usr /opt/openssl
+          bash mailsync/build.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
