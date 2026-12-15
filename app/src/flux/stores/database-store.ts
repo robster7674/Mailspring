@@ -161,6 +161,9 @@ class DatabaseStore extends MailspringStore {
   _waiting = [];
   _preparedStatementCache = new LRUCache<string, Sqlite3.Statement<any[]>>({ max: 500 });
   _queryResultCache = new LRUCache<string, QueryCacheEntry>({ max: QUERY_CACHE_MAX_ENTRIES });
+  // Bumped on every invalidation, so a query that was running when a change arrived
+  // doesn't cache rows read before that change.
+  _queryCacheGeneration = 0;
   _slowQueryStats = new Map<string, { count: number; totalMs: number; maxMs: number }>();
   _lastSlowQueryReport = 0;
   _databasePath = databasePath(AppEnv.getConfigDirPath(), AppEnv.inSpecMode());
@@ -269,10 +272,11 @@ class DatabaseStore extends MailspringStore {
         if (debugVerbose.enabled) {
           debugVerbose(`📦 Query cache hit: ${trimTo(query)}`);
         }
-        return cached.results;
+        return cached.results.slice();
       }
     }
 
+    const generation = this._queryCacheGeneration;
     const start = Date.now();
 
     if (!background) {
@@ -283,7 +287,7 @@ class DatabaseStore extends MailspringStore {
           `DatabaseStore._executeLocally took more than 100ms - ${msec}msec: ${query}`
         );
       }
-      this._cacheQueryResults(query, values, results);
+      this._cacheQueryResults(query, values, results, generation);
       return results;
     }
 
@@ -305,7 +309,7 @@ class DatabaseStore extends MailspringStore {
       const msgPrefix = msec > 100 ? '_executeInBackground took more than 100ms - ' : '';
       this._prettyConsoleLog(`${msgPrefix}${msec}msec (${agentTime}msec in background): ${query}`);
     }
-    this._cacheQueryResults(query, values, results);
+    this._cacheQueryResults(query, values, results, generation);
     return results;
   }
 
@@ -468,12 +472,16 @@ class DatabaseStore extends MailspringStore {
     });
   }
 
-  _cacheQueryResults(query: SQLString, values: SQLValue[], results: any[]) {
-    if (!query.startsWith('SELECT')) {
+  _cacheQueryResults(query: SQLString, values: SQLValue[], results: any[], generation: number) {
+    if (!query.startsWith('SELECT') || generation !== this._queryCacheGeneration) {
+      return;
+    }
+    const tables = tablesReferencedBy(query);
+    if (tables.length === 0) {
+      // Nothing could ever invalidate this entry.
       return;
     }
     const cacheKey = generateQueryCacheKey(query, values);
-    const tables = tablesReferencedBy(query);
     const isContactQuery = query.includes('`Contact`') && query.includes('`email`');
     const isThreadQuery = query.includes('`Thread`') && query.includes('`ThreadCategory`');
     const ttl = isContactQuery ? 10000 : isThreadQuery ? 2000 : 5000;
@@ -484,10 +492,15 @@ class DatabaseStore extends MailspringStore {
   // rather than clearing everything. DatabaseStore.trigger() fires on every
   // incoming sync-engine delta, which during active sync can be many times a
   // second; a full clear there would defeat the cache almost entirely.
+  //
+  // Tables the sync engine maintains alongside a model (ThreadCounts, ThreadCategory,
+  // MessageBody...) have no change records of their own, so a table matches when its
+  // name starts with `objectClass`.
   _invalidateQueryCache(objectClass: string) {
+    this._queryCacheGeneration += 1;
     const staleKeys: string[] = [];
     this._queryResultCache.forEach((entry, key) => {
-      if (entry.tables.includes(objectClass)) {
+      if (entry.tables.some((table) => table.startsWith(objectClass))) {
         staleKeys.push(key);
       }
     });

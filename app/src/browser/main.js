@@ -28,7 +28,6 @@ if (isAdvancedProfilingEnabled) {
   advancedProfiler.monitorEventLoop();
   profiler.mark(`advanced-profiler-enabled (${profilerMode} mode)`);
 }
-
 const util = require('util');
 
 const fs = require('fs');
@@ -61,10 +60,8 @@ console.inspect = function consoleInspect(val) {
   console.log(util.inspect(val, true, 7, true));
 };
 
-const electronModule = require('electron');
-const { app, session, protocol } = electronModule;
+const { app, session, protocol } = require('electron');
 const path = require('path');
-const os = require('os');
 const { developerToolsAvailable } = require('../developer-tools');
 const { claimSingleInstance } = require('./single-instance');
 
@@ -82,7 +79,7 @@ const setupConfigDir = args => {
   }
 
   // Check if a custom config dir was provided via --config-dir-path
-  let configDirPath = args.configDirPath || (app && typeof app.getPath === 'function' ? path.join(app.getPath('appData'), dirname) : path.join(os.homedir(), '.config', dirname));
+  let configDirPath = args.configDirPath || path.join(app.getPath('appData'), dirname);
 
   if (process.platform === 'linux' && process.env.SNAP) {
     // for linux snap, use the sandbox directory that is persisted between snap revisions
@@ -93,9 +90,7 @@ const setupConfigDir = args => {
   fs.mkdirSync(configDirPath, { recursive: true });
 
   // tell Electron to use this folder for local storage, etc. as well
-  if (app && typeof app.setPath === 'function') {
-    app.setPath('userData', configDirPath);
-  }
+  app.setPath('userData', configDirPath);
 
   return configDirPath;
 };
@@ -313,23 +308,19 @@ const handleStartupEventWithSquirrel = () => {
 };
 
 const start = () => {
-  if (process.platform === 'win32' && app) {
+  if (process.platform === 'win32') {
     // Must be set before setAppUserModelId so RegisterActivator writes it
     // into the Start Menu shortcut. Without this, action/reply notification
     // events are silently dropped (COM server is never registered).
-    if (typeof app.setToastActivatorCLSID === 'function') {
-      app.setToastActivatorCLSID('{E6AD16B0-2830-48E7-9DB7-439152FA917B}');
-    }
-    if (typeof app.setAppUserModelId === 'function') {
-      app.setAppUserModelId('com.squirrel.mailspring.mailspring');
-    }
+    app.setToastActivatorCLSID('{E6AD16B0-2830-48E7-9DB7-439152FA917B}');
+    app.setAppUserModelId('com.squirrel.mailspring.mailspring');
   }
 
   // Set the app name explicitly for Linux to ensure the system tray icon
   // gets a unique ID. Without this, all Electron apps share the same
   // StatusNotifierItem ID on Linux, causing their tray visibility settings
   // to be synchronized. See: https://github.com/electron/electron/issues/40936
-  if (process.platform === 'linux' && app && typeof app.setName === 'function') {
+  if (process.platform === 'linux') {
     app.setName('Mailspring');
   }
 
@@ -377,21 +368,13 @@ const start = () => {
     }
   }
 
-  if (app) {
-    try {
-      require('@electron/remote/main').initialize();
-    } catch (err) {
-      console.warn('Failed to initialize @electron/remote:', err);
-    }
-  }
+  require('@electron/remote/main').initialize();
 
   // Configure Chromium command line switches before app ready event.
   // These must be set before the ready event for them to take effect.
   // Reference: https://www.electronjs.org/docs/latest/api/command-line-switches
-  if (app && typeof app.commandLine?.appendSwitch === 'function') {
-    app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-    app.commandLine.appendSwitch('js-flags', '--harmony');
-  }
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+  app.commandLine.appendSwitch('js-flags', '--harmony');
 
   // Since Chromium 146 (Electron 41), spellcheck ignores edits made by script, to stop pages
   // probing the user's dictionary (crbug.com/415712674, chromium 291d50cbac). Slate inserts
@@ -405,7 +388,7 @@ const start = () => {
 
   // On macOS, setLoginItemSettings doesn't support passing custom args, so we
   // detect login-item launches via wasOpenedAtLogin and start in background.
-  if (app && process.platform === 'darwin' && !options.background && typeof app.getLoginItemSettings === 'function') {
+  if (process.platform === 'darwin' && !options.background) {
     const settings = app.getLoginItemSettings();
     if (settings.wasOpenedAtLogin) {
       options.background = true;
@@ -442,12 +425,9 @@ const start = () => {
     options.urlsToOpen.push(url);
   };
 
-  if (app) {
-    app.on('open-url', onOpenUrlBeforeReady);
-    app.on('open-file', onOpenFileBeforeReady);
-  }
-  if (app) {
-    app.on('ready', () => {
+  app.on('open-url', onOpenUrlBeforeReady);
+  app.on('open-file', onOpenFileBeforeReady);
+  app.on('ready', () => {
     profiler.mark('app-ready-event-fired');
     app.removeListener('open-file', onOpenFileBeforeReady);
     app.removeListener('open-url', onOpenUrlBeforeReady);
@@ -485,35 +465,26 @@ const start = () => {
         responseHeaders: {
           ...details.responseHeaders,
           'Content-Security-Policy': [
-            "default-src * mailspring:; script-src 'self' 'unsafe-inline' 'unsafe-eval' chrome-extension://react-developer-tools; style-src * 'unsafe-inline' mailspring:; img-src * data: mailspring: file:; object-src none; media-src mailspring:; manifest-src none;",
+            "default-src * mailspring:; script-src 'self' 'unsafe-inline' chrome-extension://react-developer-tools; style-src * 'unsafe-inline' mailspring:; img-src * data: mailspring: file:; object-src none; media-src mailspring:; manifest-src none;",
           ],
         },
       });
     });
 
-    // eslint-disable-next-line
     profiler.mark('application-module-load-start');
+    // eslint-disable-next-line
     const Application = require(path.join(options.resourcePath, 'src', 'browser', 'application'))
       .default;
     profiler.mark('application-module-load-complete');
-
-    profiler.mark('application-instantiation-start');
     global.application = new Application();
     profiler.mark('application-instantiation-complete');
-
-    profiler.mark('application-start-start');
+    // Application.start() prints the profiler summary once it has finished.
     global.application.start(options);
-    profiler.mark('application-start-complete');
 
     if (!options.specMode) {
-      const totalTime = Date.now() - global.shellStartTime;
-      console.log(`App load time: ${totalTime}ms`);
-      if (process.env.PROFILE_STARTUP === '1') {
-        profiler.summary();
-      }
+      console.log(`App load time: ${Date.now() - global.shellStartTime}ms`);
     }
-    });
-  }
+  });
 };
 
 start();

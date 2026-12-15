@@ -64,3 +64,58 @@ describe('DatabaseStore._query', () => {
     expect(error.message).toContain('unable to open database file');
   });
 });
+
+describe('DatabaseStore query result cache', () => {
+  let wasOpen;
+
+  beforeEach(() => {
+    jasmine.unspy(DatabaseStore, '_query');
+    wasOpen = DatabaseStore._open;
+    DatabaseStore._open = true;
+    DatabaseStore._queryResultCache.clear();
+  });
+
+  afterEach(() => {
+    DatabaseStore._open = wasOpen;
+    DatabaseStore._queryResultCache.clear();
+  });
+
+  it('serves a repeated SELECT from the cache, as a copy of the array', async () => {
+    spyOn(DatabaseStore, '_executeLocally').andCallFake(async () => [{ id: 't1' }]);
+    const first = await DatabaseStore._query('SELECT * FROM `Thread`');
+    const second = await DatabaseStore._query('SELECT * FROM `Thread`');
+    expect((DatabaseStore._executeLocally as any).callCount).toBe(1);
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
+  it('does not cache queries it cannot attribute to a table', async () => {
+    spyOn(DatabaseStore, '_executeLocally').andCallFake(async () => [{ n: 1 }]);
+    await DatabaseStore._query('SELECT 1');
+    await DatabaseStore._query('SELECT 1');
+    expect((DatabaseStore._executeLocally as any).callCount).toBe(2);
+  });
+
+  it('evicts tables derived from a changed model, such as ThreadCounts for Thread', async () => {
+    spyOn(DatabaseStore, '_executeLocally').andCallFake(async () => [{ unread: 1 }]);
+    await DatabaseStore._query('SELECT * FROM `ThreadCounts`');
+    await DatabaseStore._query('SELECT * FROM `Contact`');
+    DatabaseStore._invalidateQueryCache('Thread');
+    await DatabaseStore._query('SELECT * FROM `ThreadCounts`');
+    await DatabaseStore._query('SELECT * FROM `Contact`');
+    expect((DatabaseStore._executeLocally as any).callCount).toBe(3);
+  });
+
+  it('does not cache rows read before a change that arrived mid-query', async () => {
+    let finish;
+    spyOn(DatabaseStore, '_executeLocally').andCallFake(
+      () => new Promise((resolve) => (finish = resolve))
+    );
+    const pending = DatabaseStore._query('SELECT * FROM `Thread`');
+    await Promise.resolve();
+    DatabaseStore._invalidateQueryCache('Thread');
+    finish([{ id: 'stale' }]);
+    await pending;
+    expect(DatabaseStore._queryResultCache.size).toBe(0);
+  });
+});

@@ -103,7 +103,7 @@ export default class Application extends EventEmitter {
   _databaseAccessLock: any = null;
 
   async start(options) {
-    const profiler = global.startupProfiler || { mark: () => {} };
+    const profiler = global.startupProfiler || { mark: () => {}, summary: () => {} };
     const advancedProfiler = global.advancedProfiler || {
       trackAsyncOperation: (n, p) => p,
       trackOperation: () => {},
