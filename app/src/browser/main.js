@@ -28,23 +28,27 @@ if (isAdvancedProfilingEnabled) {
   advancedProfiler.monitorEventLoop();
   profiler.mark(`advanced-profiler-enabled (${profilerMode} mode)`);
 }
-
 const util = require('util');
 
 const fs = require('fs');
 
 // On Linux, writes to process.stdout/stderr use a synchronous fast path when
-// the fd is a pipe. If the reader end of that pipe has gone away (eg. the
-// terminal or launcher that started Mailspring has exited), the write fails
-// with EPIPE and — because there's no 'error' listener on the stream — Node
-// throws it synchronously instead of emitting it. When this happens inside
-// our `uncaughtException` handler (which itself logs via console.error), the
-// thrown EPIPE re-enters the same handler, producing an infinite crash loop.
-// Swallowing EPIPE here lets writes to a dead stdout/stderr silently no-op.
+// the fd is a pipe or a plain file. If the destination goes away or becomes
+// unwritable — the reader end of a pipe exits (EPIPE), or the fd is backed by
+// a filesystem that's read-only or gone (EROFS, seen eg. under snap when a
+// revision's squashfs mount is swapped out from under a running process, or
+// EIO/ENOSPC/EBADF for similar reasons) — the write throws synchronously
+// instead of emitting an event, because there's no 'error' listener on the
+// stream. When this happens inside our `uncaughtException` handler (which
+// itself logs via console.error), the thrown error re-enters the same
+// handler, producing a crash loop. None of these codes are actionable by the
+// app, so swallow them all here and let writes to a dead stdout/stderr
+// silently no-op.
+const IGNORABLE_STREAM_ERROR_CODES = new Set(['EPIPE', 'EROFS', 'EIO', 'ENOSPC', 'EBADF']);
 for (const stream of [process.stdout, process.stderr]) {
   if (stream) {
     stream.on('error', error => {
-      if (error && error.code === 'EPIPE') {
+      if (error && IGNORABLE_STREAM_ERROR_CODES.has(error.code)) {
         return;
       }
       throw error;
@@ -56,10 +60,10 @@ console.inspect = function consoleInspect(val) {
   console.log(util.inspect(val, true, 7, true));
 };
 
-const electronModule = require('electron');
-const { app, session, protocol } = electronModule;
+const { app, session, protocol } = require('electron');
 const path = require('path');
-const os = require('os');
+const { developerToolsAvailable } = require('../developer-tools');
+const { claimSingleInstance } = require('./single-instance');
 
 if (typeof process.setFdLimit === 'function') {
   process.setFdLimit(1024);
@@ -75,7 +79,7 @@ const setupConfigDir = args => {
   }
 
   // Check if a custom config dir was provided via --config-dir-path
-  let configDirPath = args.configDirPath || (app && typeof app.getPath === 'function' ? path.join(app.getPath('appData'), dirname) : path.join(os.homedir(), '.config', dirname));
+  let configDirPath = args.configDirPath || path.join(app.getPath('appData'), dirname);
 
   if (process.platform === 'linux' && process.env.SNAP) {
     // for linux snap, use the sandbox directory that is persisted between snap revisions
@@ -86,9 +90,7 @@ const setupConfigDir = args => {
   fs.mkdirSync(configDirPath, { recursive: true });
 
   // tell Electron to use this folder for local storage, etc. as well
-  if (app && typeof app.setPath === 'function') {
-    app.setPath('userData', configDirPath);
-  }
+  app.setPath('userData', configDirPath);
 
   return configDirPath;
 };
@@ -188,14 +190,21 @@ const parseCommandLine = argv => {
     process.stdout.write(`${version}\n`);
     process.exit(0);
   }
-  const devMode = args['dev'] || args['test'];
+  // A packaged build silently ignores both flags rather than letting a release be switched
+  // into development mode from the command line. See developerToolsAvailable().
+  const developerBuild = developerToolsAvailable();
+  const devMode = developerBuild && (args['dev'] || args['test']);
   const logFile = args['log-file'];
-  const specMode = args['test'];
+  const specMode = developerBuild && args['test'];
   const jUnitXmlPath = args['junit-xml'];
   const safeMode = args['safe'];
   const background = args['background'];
   const configDirPath = args['config-dir-path'];
-  const specDirectory = args['spec-directory'];
+  const specDirectory = args['spec-directory'] && path.resolve(args['spec-directory']);
+  if (specDirectory && !fs.existsSync(specDirectory)) {
+    process.stderr.write(`--spec-directory does not exist: ${specDirectory}\n`);
+    process.exit(1);
+  }
   const specFilePattern = args['spec-file-pattern'];
   const showSpecsInWindow = specMode === 'window';
   const resourcePath = path.normalize(path.resolve(path.dirname(path.dirname(__dirname))));
@@ -299,39 +308,43 @@ const handleStartupEventWithSquirrel = () => {
 };
 
 const start = () => {
-  if (process.platform === 'win32' && app) {
+  if (process.platform === 'win32') {
     // Must be set before setAppUserModelId so RegisterActivator writes it
     // into the Start Menu shortcut. Without this, action/reply notification
     // events are silently dropped (COM server is never registered).
-    if (typeof app.setToastActivatorCLSID === 'function') {
-      app.setToastActivatorCLSID('{E6AD16B0-2830-48E7-9DB7-439152FA917B}');
-    }
-    if (typeof app.setAppUserModelId === 'function') {
-      app.setAppUserModelId('com.squirrel.mailspring.mailspring');
-    }
+    app.setToastActivatorCLSID('{E6AD16B0-2830-48E7-9DB7-439152FA917B}');
+    app.setAppUserModelId('com.squirrel.mailspring.mailspring');
   }
 
   // Set the app name explicitly for Linux to ensure the system tray icon
   // gets a unique ID. Without this, all Electron apps share the same
   // StatusNotifierItem ID on Linux, causing their tray visibility settings
   // to be synchronized. See: https://github.com/electron/electron/issues/40936
-  if (process.platform === 'linux' && app && typeof app.setName === 'function') {
+  if (process.platform === 'linux') {
     app.setName('Mailspring');
   }
 
 
-  if (protocol && typeof protocol.registerSchemesAsPrivileged === 'function') {
-    protocol.registerSchemesAsPrivileged([
-      {
-        scheme: 'mailspring',
-        privileges: {
-          secure: true,
-          supportFetchAPI: true,
-          corsEnabled: true,
-        }
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: 'mailspring',
+      privileges: {
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
       }
-    ]);
-  }
+    },
+    {
+      // Sandboxed Views; served per-session by view-sessions.ts. `standard` gives each
+      // View its own origin (mailspring-view://<viewId>/) so its storage is isolated.
+      scheme: 'mailspring-view',
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+      }
+    }
+  ])
 
   if (handleStartupEventWithSquirrel()) {
     return;
@@ -355,21 +368,18 @@ const start = () => {
     }
   }
 
-  if (app) {
-    try {
-      require('@electron/remote/main').initialize();
-    } catch (err) {
-      console.warn('Failed to initialize @electron/remote:', err);
-    }
-  }
+  require('@electron/remote/main').initialize();
 
   // Configure Chromium command line switches before app ready event.
   // These must be set before the ready event for them to take effect.
   // Reference: https://www.electronjs.org/docs/latest/api/command-line-switches
-  if (app && typeof app.commandLine?.appendSwitch === 'function') {
-    app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-    app.commandLine.appendSwitch('js-flags', '--harmony');
-  }
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+  app.commandLine.appendSwitch('js-flags', '--harmony');
+
+  // Since Chromium 146 (Electron 41), spellcheck ignores edits made by script, to stop pages
+  // probing the user's dictionary (crbug.com/415712674, chromium 291d50cbac). Slate inserts
+  // every keystroke itself, so without this the composer body is never spellchecked.
+  app.commandLine.appendSwitch('enable-features', 'UnrestrictSpellingAndGrammarForTesting');
 
   const options = parseCommandLine(process.argv);
   global.errorLogger = setupErrorLogger(options);
@@ -378,33 +388,32 @@ const start = () => {
 
   // On macOS, setLoginItemSettings doesn't support passing custom args, so we
   // detect login-item launches via wasOpenedAtLogin and start in background.
-  if (app && process.platform === 'darwin' && !options.background && typeof app.getLoginItemSettings === 'function') {
+  if (process.platform === 'darwin' && !options.background) {
     const settings = app.getLoginItemSettings();
     if (settings.wasOpenedAtLogin) {
       options.background = true;
     }
   }
 
-  if (app && !options.devMode) {
-    if (typeof app.requestSingleInstanceLock === 'function') {
-      const gotTheLock = app.requestSingleInstanceLock();
+  if (!options.devMode) {
+    const gotTheLock = claimSingleInstance(app, process.argv, argv => {
+      global.application.handleLaunchOptions(parseCommandLine(argv));
+    });
 
-      if (!gotTheLock) {
-        console.log('Exiting because another instance of the app is already running.');
-        if (typeof app.exit === 'function') {
-          app.exit(1);
-        }
-        return;
-      }
-
-      app.on('second-instance', (event, commandLine, workingDirectory) => {
-        const otherOpts = parseCommandLine(commandLine);
-        global.application.handleLaunchOptions(otherOpts);
-      });
+    if (!gotTheLock) {
+      console.log('Exiting because another instance of the app is already running.');
+      app.exit(1);
+      return;
     }
   }
 
   setupCompileCache(configDirPath, options.devMode);
+
+  // Must precede `ready`: disableHardwareAcceleration() has no effect afterward.
+  require('./hardware-acceleration-recovery').applyPersistentSoftwareRendering(
+    app,
+    configDirPath
+  );
 
   const onOpenFileBeforeReady = (event, file) => {
     event.preventDefault();
@@ -416,12 +425,9 @@ const start = () => {
     options.urlsToOpen.push(url);
   };
 
-  if (app) {
-    app.on('open-url', onOpenUrlBeforeReady);
-    app.on('open-file', onOpenFileBeforeReady);
-  }
-  if (app) {
-    app.on('ready', () => {
+  app.on('open-url', onOpenUrlBeforeReady);
+  app.on('open-file', onOpenFileBeforeReady);
+  app.on('ready', () => {
     profiler.mark('app-ready-event-fired');
     app.removeListener('open-file', onOpenFileBeforeReady);
     app.removeListener('open-url', onOpenUrlBeforeReady);
@@ -459,35 +465,26 @@ const start = () => {
         responseHeaders: {
           ...details.responseHeaders,
           'Content-Security-Policy': [
-            "default-src * mailspring:; script-src 'self' 'unsafe-inline' 'unsafe-eval' chrome-extension://react-developer-tools; style-src * 'unsafe-inline' mailspring:; img-src * data: mailspring: file:; object-src none; media-src mailspring:; manifest-src none;",
+            "default-src * mailspring:; script-src 'self' 'unsafe-inline' chrome-extension://react-developer-tools; style-src * 'unsafe-inline' mailspring:; img-src * data: mailspring: file:; object-src none; media-src mailspring:; manifest-src none;",
           ],
         },
       });
     });
 
-    // eslint-disable-next-line
     profiler.mark('application-module-load-start');
+    // eslint-disable-next-line
     const Application = require(path.join(options.resourcePath, 'src', 'browser', 'application'))
       .default;
     profiler.mark('application-module-load-complete');
-
-    profiler.mark('application-instantiation-start');
     global.application = new Application();
     profiler.mark('application-instantiation-complete');
-
-    profiler.mark('application-start-start');
+    // Application.start() prints the profiler summary once it has finished.
     global.application.start(options);
-    profiler.mark('application-start-complete');
 
     if (!options.specMode) {
-      const totalTime = Date.now() - global.shellStartTime;
-      console.log(`App load time: ${totalTime}ms`);
-      if (process.env.PROFILE_STARTUP === '1') {
-        profiler.summary();
-      }
+      console.log(`App load time: ${Date.now() - global.shellStartTime}ms`);
     }
-    });
-  }
+  });
 };
 
 start();

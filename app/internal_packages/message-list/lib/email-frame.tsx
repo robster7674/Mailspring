@@ -11,6 +11,28 @@ import {
 } from 'mailspring-exports';
 import { adjustImages } from './adjust-images';
 import EmailFrameStylesStore from './email-frame-styles-store';
+import {
+  backgroundColorBehind,
+  hasMostlyLightText,
+  prepareEmailColors,
+} from './email-color-detection';
+
+/**
+ * Renders the message in the theme's color scheme rather than the OS's. The iframe
+ * element's `color-scheme` decides what `prefers-color-scheme` matches inside it, so
+ * emails' dark-mode rules (eg. Google Calendar's `#e8eaed` text) apply only in a
+ * dark theme.
+ *
+ * The message document's root gets the same scheme: emails often declare their own
+ * (newsletters' `light dark`, Dark Reader's `dark`), and when it differs from the
+ * iframe element's, Chromium paints the iframe an opaque canvas. An inline !important
+ * declaration is the only author style that outranks !important rules inside an `@layer`.
+ */
+export function setColorSchemeFromTheme(doc: Document, iframeEl: HTMLIFrameElement) {
+  const scheme = AppEnv.themes.isActiveThemeDark() ? 'dark' : 'light';
+  iframeEl.style.colorScheme = scheme;
+  doc.documentElement.style.setProperty('color-scheme', scheme, 'important');
+}
 
 interface EmailFrameProps {
   content: string;
@@ -78,7 +100,7 @@ export default class EmailFrame extends React.Component<EmailFrameProps> {
     // the `border-collapse: collapse` css property while setting a
     // `padding`.
     const { message, showQuotedText } = this.props;
-    const styles = EmailFrameStylesStore.styles();
+    const { themeStyles, renderModeStyles } = EmailFrameStylesStore.styles();
     const restrictWidth = AppEnv.config.get('core.reading.restrictMaxWidth');
 
     let content = this.props.content;
@@ -93,23 +115,39 @@ export default class EmailFrame extends React.Component<EmailFrameProps> {
     if (message.plaintext) {
       doc.write(
         `<!DOCTYPE html>` +
-          (styles ? `<style>${styles}</style>` : '') +
+          `<style>${themeStyles}</style>` +
           `<div id='inbox-plain-wrapper' class="${process.platform}"></div>`
       );
       doc.close();
+      setColorSchemeFromTheme(doc, iframeEl);
       const plainWrapper = doc.getElementById('inbox-plain-wrapper');
       plainWrapper.innerText = content;
       plainWrapper.setAttribute('role', 'document');
     } else {
       doc.write(
         `<!DOCTYPE html>` +
-          (styles ? `<style>${styles}</style>` : '') +
+          `<style>${themeStyles || ''}</style>` +
+          `<style data-email-render-mode>${renderModeStyles || ''}</style>` +
           `<div id='inbox-html-wrapper' class="${process.platform}">${content}</div>`
       );
       doc.close();
+      setColorSchemeFromTheme(doc, iframeEl);
       const htmlWrapper = doc.getElementById('inbox-html-wrapper');
       if (htmlWrapper) {
         htmlWrapper.setAttribute('role', 'document');
+        try {
+          // Note: In some cases, prepareEmailColors modifies the doc, replacing
+          // hardcoded black text with inherited colors for better theme support.
+          const hasBackground = prepareEmailColors(htmlWrapper, backgroundColorBehind(iframeEl));
+          htmlWrapper.classList.toggle('has-background', hasBackground);
+          // Exempts emails designed for a dark page from the dark-theme inversion.
+          htmlWrapper.classList.toggle(
+            'has-light-text',
+            hasBackground && hasMostlyLightText(htmlWrapper)
+          );
+        } catch (e) {
+          AppEnv.reportError(e);
+        }
       }
     }
 

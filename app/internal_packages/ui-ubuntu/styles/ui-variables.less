@@ -14,8 +14,18 @@
 
 .sheet-container {
   .sheet-toolbar {
-    .btn-toolbar img.content-mask {
+    .btn-toolbar img.content-mask,
+    .btn-ghost:not([aria-pressed='true']) img.content-mask,
+    .btn-bare img.content-mask,
+    .view-select img.content-mask {
       background-color: @light;
+    }
+    .item-compose svg {
+      color: @light;
+    }
+    // Its hover fill comes from this colour.
+    .btn-ghost {
+      color: @light;
     }
 
     .sheet-toolbar-container {
@@ -32,7 +42,7 @@
         color: @light;
       }
       .toolbar-activity .activity-toolbar-icon {
-        background: @light;
+        color: @light;
       }
     }
   }
@@ -42,21 +52,42 @@
     background-color: @light;
   }
 
+  // The macOS glass rims are white and clash with this dark toolbar; use a
+  // plain hairline edge instead.
+  body.platform-darwin & .sheet-toolbar .sheet-toolbar-container {
+    .btn.btn-toolbar,
+    .button-group {
+      box-shadow: 0 0 0 1px lighten(@toolbar-background-color, 14%);
+    }
+    .button-group .btn.btn-toolbar {
+      box-shadow: none;
+    }
+  }
+
   .sheet-toolbar .item-back .item-back-title {
     color: @light;
   }
 
   .sheet-toolbar .selection-bar {
     .absolute {
-      border-color: lighten(@toolbar-background-color, 5%);
-      background-color: darken(@toolbar-background-color, 8%);
-
       .inner {
         .centered {
           color: @light;
         }
       }
     }
+  }
+
+  // The nav rail continues the toolbar, flat at the gradient's bottom stop. Matches the
+  // specificity of the toolbar rule above to outrank the core platform rules.
+  .sheet-toolbar ~ .nav-rail-frame {
+    background: darken(@toolbar-background-color, 5%);
+  }
+  .nav-rail .nav-rail-item:hover {
+    background: fade(@light, 12%);
+  }
+  .nav-rail .nav-rail-item:not(.active) img.content-mask {
+    background-color: @light;
   }
 }
 

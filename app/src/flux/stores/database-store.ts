@@ -24,7 +24,12 @@ const SLOW_QUERY_REPORT_INTERVAL = 60000;
 const SLOW_QUERY_STATS_MAX_ENTRIES = 200;
 const QUERY_CACHE_MAX_ENTRIES = 500;
 
-type AgentResponse = { results: any[]; agentTime: number };
+type AgentResponse = { results: any[]; agentTime: number; error?: string };
+type AgentOpenQuery = {
+  query: SQLString;
+  values: SQLValue[];
+  resolve: (args: AgentResponse) => void;
+};
 type SQLString = string;
 type SQLValue = boolean | string | number;
 type QueryCacheEntry = { results: any[]; tables: string[] };
@@ -79,6 +84,15 @@ async function openDatabase(dbPath: string) {
     db.pragma(`main.page_size = 8192`);
     db.pragma(`main.cache_size = 20000`);
     db.pragma(`main.synchronous = NORMAL`);
+
+    // https://www.sqlite.org/mmap.html
+    // Pages inside the mapping are read straight from the OS page cache instead of being
+    // copied into SQLite's cache. The mapping covers the start of the file, not its hottest
+    // pages, so it is sized to SQLite's maximum (SQLITE_MAX_MMAP_SIZE, 2 GB). On Windows a
+    // mapping stops the sync engine from truncating the file; SQLite ignores that failure
+    // (ERROR_USER_MAPPED_FILE in winTruncate) and the file keeps its size until a later
+    // truncate succeeds.
+    db.pragma(`mmap_size = 2147418112`);
     return db;
   } catch (err) {
     handleUnrecoverableDatabaseError(err);
@@ -147,6 +161,9 @@ class DatabaseStore extends MailspringStore {
   _waiting = [];
   _preparedStatementCache = new LRUCache<string, Sqlite3.Statement<any[]>>({ max: 500 });
   _queryResultCache = new LRUCache<string, QueryCacheEntry>({ max: QUERY_CACHE_MAX_ENTRIES });
+  // Bumped on every invalidation, so a query that was running when a change arrived
+  // doesn't cache rows read before that change.
+  _queryCacheGeneration = 0;
   _slowQueryStats = new Map<string, { count: number; totalMs: number; maxMs: number }>();
   _lastSlowQueryReport = 0;
   _databasePath = databasePath(AppEnv.getConfigDirPath(), AppEnv.inSpecMode());
@@ -230,68 +247,70 @@ class DatabaseStore extends MailspringStore {
   //
   // If a query is made before the database has been opened, the query will be
   // held in a queue and run / resolved when the database is ready.
-  _query(query: SQLString, values: SQLValue[] = [], background = false) {
-    // eslint-disable-next-line no-async-promise-executor
-    return new Promise<{ [key: string]: any }[]>(async (resolve, reject) => {
-      if (!this._open) {
-        this._waiting.push(() => this._query(query, values).then(resolve, reject));
-        return;
-      }
-
-      // Undefined, True, and False are not valid SQLite datatypes:
-      // https://www.sqlite.org/datatype3.html
-      values.forEach((val, idx) => {
-        if (val === false) {
-          values[idx] = 0;
-        } else if (val === true) {
-          values[idx] = 1;
-        } else if (val === undefined) {
-          values[idx] = null;
-        }
+  async _query(query: SQLString, values: SQLValue[] = [], background = false) {
+    if (!this._open) {
+      return new Promise<{ [key: string]: any }[]>((resolve, reject) => {
+        this._waiting.push(() => this._query(query, values, background).then(resolve, reject));
       });
+    }
 
-      if (query.startsWith('SELECT')) {
-        const cacheKey = generateQueryCacheKey(query, values);
-        const cached = this._queryResultCache.get(cacheKey);
-        if (cached) {
-          if (debugVerbose.enabled) {
-            debugVerbose(`📦 Query cache hit: ${trimTo(query)}`);
-          }
-          resolve(cached.results);
-          return;
-        }
-      }
-
-      const start = Date.now();
-
-      if (!background) {
-        const results = await this._executeLocally(query, values);
-        const msec = Date.now() - start;
-        if (msec > 100) {
-          this._prettyConsoleLog(
-            `DatabaseStore._executeLocally took more than 100ms - ${msec}msec: ${query}`
-          );
-        }
-        this._cacheQueryResults(query, values, results);
-        resolve(results);
-      } else {
-        const { results, agentTime } = await this._executeInBackground(query, values);
-        const msec = Date.now() - start;
-        if (debugVerbose.enabled) {
-          const q = `🔶 (${msec}ms) Background: ${query}`;
-          debugVerbose(trimTo(q));
-        }
-
-        if (msec > 100) {
-          const msgPrefix = msec > 100 ? '_executeInBackground took more than 100ms - ' : '';
-          this._prettyConsoleLog(
-            `${msgPrefix}${msec}msec (${agentTime}msec in background): ${query}`
-          );
-        }
-        this._cacheQueryResults(query, values, results);
-        resolve(results);
+    // Undefined, True, and False are not valid SQLite datatypes:
+    // https://www.sqlite.org/datatype3.html
+    values.forEach((val, idx) => {
+      if (val === false) {
+        values[idx] = 0;
+      } else if (val === true) {
+        values[idx] = 1;
+      } else if (val === undefined) {
+        values[idx] = null;
       }
     });
+
+    if (query.startsWith('SELECT')) {
+      const cached = this._queryResultCache.get(generateQueryCacheKey(query, values));
+      if (cached) {
+        if (debugVerbose.enabled) {
+          debugVerbose(`📦 Query cache hit: ${trimTo(query)}`);
+        }
+        return cached.results.slice();
+      }
+    }
+
+    const generation = this._queryCacheGeneration;
+    const start = Date.now();
+
+    if (!background) {
+      const results = await this._executeLocally(query, values);
+      const msec = Date.now() - start;
+      if (msec > 100) {
+        this._prettyConsoleLog(
+          `DatabaseStore._executeLocally took more than 100ms - ${msec}msec: ${query}`
+        );
+      }
+      this._cacheQueryResults(query, values, results, generation);
+      return results;
+    }
+
+    const { results, agentTime, error } = await this._executeInBackground(query, values);
+    if (error) {
+      // The agent opens its own connection, so _executeLocally's check never sees this.
+      if (/database disk image is malformed/i.test(error)) {
+        handleUnrecoverableDatabaseError(new Error(error));
+      }
+      throw new Error(`DatabaseStore: Query ${query} failed in background: ${error}`);
+    }
+    const msec = Date.now() - start;
+    if (debugVerbose.enabled) {
+      const q = `🔶 (${msec}ms) Background: ${query}`;
+      debugVerbose(trimTo(q));
+    }
+
+    if (msec > 100) {
+      const msgPrefix = msec > 100 ? '_executeInBackground took more than 100ms - ' : '';
+      this._prettyConsoleLog(`${msgPrefix}${msec}msec (${agentTime}msec in background): ${query}`);
+    }
+    this._cacheQueryResults(query, values, results, generation);
+    return results;
   }
 
   async _executeLocally(query: SQLString, values: SQLValue[]) {
@@ -303,7 +322,7 @@ class DatabaseStore extends MailspringStore {
 
     const schemaChangedStr = 'database schema has changed';
 
-    const retryableRegexp = new RegExp(`(database is locked)||(${schemaChangedStr})`, 'i');
+    const retryableRegexp = new RegExp(`(database is locked)|(${schemaChangedStr})`, 'i');
 
     // Because other processes may be writing to the database and modifying the
     // schema (running ANALYZE, etc.), we may `prepare` a statement and then be
@@ -377,31 +396,51 @@ class DatabaseStore extends MailspringStore {
 
   _agent?: ChildProcess;
   _agentSpawnFailed = false;
-  _agentOpenQueries: { [id: string]: (args: AgentResponse) => void };
+  _agentOpenQueries: { [id: string]: AgentOpenQuery };
 
-  _executeInBackground(query: SQLString, values: SQLValue[]) {
+  async _executeInBackground(query: SQLString, values: SQLValue[]): Promise<AgentResponse> {
     if (!this._agent && !this._agentSpawnFailed) {
-      this._agentOpenQueries = {};
+      // Each agent answers only the queries sent to it, so an agent that exits after its
+      // replacement started settles its own queries and leaves the replacement alone.
+      const openQueries: { [id: string]: AgentOpenQuery } = {};
+      this._agentOpenQueries = openQueries;
       try {
-        this._agent = childProcess.fork(AGENT_PATH, [], { silent: true });
-        if (this._agent.stdout)
-          this._agent.stdout.on('data', (data) => console.log(data.toString()));
-        if (this._agent.stderr)
-          this._agent.stderr.on('data', (data) => console.error(data.toString()));
-        this._agent.on('close', (code) => {
+        // Pass a null-prototype copy of the environment so a prototype-pollution
+        // bug elsewhere in the process cannot inject inherited properties into
+        // this forked Node agent's environment. See GHSA-gjr7-3mj2-cr54.
+        const agent = childProcess.fork(AGENT_PATH, [], {
+          silent: true,
+          env: Object.assign(Object.create(null), process.env),
+        });
+        this._agent = agent;
+        if (agent.stdout) agent.stdout.on('data', (data) => console.log(data.toString()));
+        if (agent.stderr) agent.stderr.on('data', (data) => console.error(data.toString()));
+        agent.on('close', (code) => {
           debug(`Query Agent: exited with code ${code}`);
-          this._agent = null;
+          if (this._agent === agent) this._agent = null;
+          // The agent exits after 5s idle, which can race a query sent just before, and when
+          // it can't open the database (database-agent.js). Its unanswered queries run in this
+          // process instead of waiting forever; if the database can't be opened, they fail.
+          for (const id of Object.keys(openQueries)) {
+            const { query, values, resolve } = openQueries[id];
+            delete openQueries[id];
+            this._executeLocally(query, values).then(
+              (results) => resolve({ results, agentTime: -1 }),
+              (err) =>
+                resolve({ results: null, agentTime: -1, error: `${err} (agent exited ${code})` })
+            );
+          }
         });
-        this._agent.on('error', (err) => {
+        agent.on('error', (err) => {
           console.error(`Query Agent: failed to start or receive message: ${err.toString()}`);
-          if (this._agent) this._agent.kill('SIGTERM');
-          this._agent = null;
+          agent.kill('SIGTERM');
+          if (this._agent === agent) this._agent = null;
         });
-        this._agent.on('message', (message: Record<string, any>) => {
-          const { type, id, results, agentTime } = message;
-          if (type === 'results' && this._agentOpenQueries[id]) {
-            this._agentOpenQueries[id]({ results, agentTime });
-            delete this._agentOpenQueries[id];
+        agent.on('message', (message: Record<string, any>) => {
+          const { type, id, results, agentTime, error } = message;
+          if ((type === 'results' || type === 'error') && openQueries[id]) {
+            openQueries[id].resolve({ results, agentTime, error });
+            delete openQueries[id];
           }
         });
       } catch (err) {
@@ -418,27 +457,31 @@ class DatabaseStore extends MailspringStore {
       }
     }
 
-    // eslint-disable-next-line no-async-promise-executor
-    return new Promise<AgentResponse>(async (resolve) => {
-      if (!this._agent) {
-        // Something bad has happened and we were immediately unable to spawn the query helper.
-        // Fall back to running the query in-process.
-        const results = await this._executeLocally(query, values);
-        resolve({ results, agentTime: -1 });
-        return;
-      }
+    if (!this._agent) {
+      // Something bad has happened and we were immediately unable to spawn the query helper.
+      // Fall back to running the query in-process.
+      const results = await this._executeLocally(query, values);
+      return { results, agentTime: -1 };
+    }
+    const agent = this._agent;
+    const openQueries = this._agentOpenQueries;
+    return new Promise<AgentResponse>((resolve) => {
       const id = Utils.generateTempId();
-      this._agentOpenQueries[id] = resolve;
-      this._agent.send({ query, values, id, dbpath: this._databasePath });
+      openQueries[id] = { query, values, resolve };
+      agent.send({ query, values, id, dbpath: this._databasePath });
     });
   }
 
-  _cacheQueryResults(query: SQLString, values: SQLValue[], results: any[]) {
-    if (!query.startsWith('SELECT')) {
+  _cacheQueryResults(query: SQLString, values: SQLValue[], results: any[], generation: number) {
+    if (!query.startsWith('SELECT') || generation !== this._queryCacheGeneration) {
+      return;
+    }
+    const tables = tablesReferencedBy(query);
+    if (tables.length === 0) {
+      // Nothing could ever invalidate this entry.
       return;
     }
     const cacheKey = generateQueryCacheKey(query, values);
-    const tables = tablesReferencedBy(query);
     const isContactQuery = query.includes('`Contact`') && query.includes('`email`');
     const isThreadQuery = query.includes('`Thread`') && query.includes('`ThreadCategory`');
     const ttl = isContactQuery ? 10000 : isThreadQuery ? 2000 : 5000;
@@ -449,10 +492,15 @@ class DatabaseStore extends MailspringStore {
   // rather than clearing everything. DatabaseStore.trigger() fires on every
   // incoming sync-engine delta, which during active sync can be many times a
   // second; a full clear there would defeat the cache almost entirely.
+  //
+  // Tables the sync engine maintains alongside a model (ThreadCounts, ThreadCategory,
+  // MessageBody...) have no change records of their own, so a table matches when its
+  // name starts with `objectClass`.
   _invalidateQueryCache(objectClass: string) {
+    this._queryCacheGeneration += 1;
     const staleKeys: string[] = [];
     this._queryResultCache.forEach((entry, key) => {
-      if (entry.tables.includes(objectClass)) {
+      if (entry.tables.some((table) => table.startsWith(objectClass))) {
         staleKeys.push(key);
       }
     });

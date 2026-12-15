@@ -92,7 +92,7 @@ lazyLoadAndRegisterModel(`ProviderSyncbackRequest`, 'provider-syncback-request')
 // Search Query Interfaces
 lazyLoad(`SearchQueryAST`, 'services/search/search-query-ast');
 lazyLoad(`SearchQueryParser`, 'services/search/search-query-parser');
-lazyLoad(`IMAPSearchQueryBackend`, 'services/search/search-query-backend-imap');
+lazyLoad(`RemoteSearchQueryBackend`, 'services/search/search-query-backend-remote');
 
 // Tasks
 lazyLoad(`TaskFactory`, 'flux/tasks/task-factory');
@@ -156,6 +156,10 @@ load(`FocusedContactsStore`, 'flux/stores/focused-contacts-store');
 load(`FolderSyncProgressStore`, 'flux/stores/folder-sync-progress-store');
 load(`FocusedPerspectiveStore`, 'flux/stores/focused-perspective-store');
 load(`SearchableComponentStore`, 'flux/stores/searchable-component-store');
+lazyLoad(`LocalModelStore`, 'flux/stores/local-model-store');
+lazyLoad(`AIStore`, 'flux/stores/ai-store');
+lazyLoad(`LocalModelPrompt`, 'flux/stores/local-model-prompt');
+lazyLoad(`LocalModelSummaries`, 'flux/stores/local-model-summaries');
 
 lazyLoad(`ServiceRegistry`, `registries/service-registry`);
 
@@ -184,9 +188,11 @@ lazyLoad(`DOMUtils`, 'dom-utils');
 lazyLoad(`DateUtils`, 'date-utils');
 lazyLoadWithGetter(`imapUtf7`, () => require('../utils/imap-utf7').imapUtf7);
 lazyLoad(`CalendarUtils`, 'calendar-utils');
+lazyLoad(`CalendarDateUtils`, 'calendar-date');
 lazyLoad(`ICSEventHelpers`, 'ics-event-helpers');
 lazyLoad(`FsUtils`, 'fs-utils');
 lazyLoad(`CanvasUtils`, 'canvas-utils');
+lazyLoad(`DragDropTypes`, 'drag-drop-types');
 lazyLoad(`RegExpUtils`, 'regexp-utils');
 lazyLoad(`MenuHelpers`, 'menu-helpers');
 lazyLoad(`VirtualDOMUtils`, 'virtual-dom-utils');

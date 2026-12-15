@@ -2,6 +2,7 @@ import React, { CSSProperties } from 'react';
 
 import { localized, Utils, ComponentRegistry, WorkspaceStore } from 'mailspring-exports';
 import { InjectedComponentSet } from './components/injected-component-set';
+import InjectedComponentErrorBoundary from './components/injected-component-error-boundary';
 import { ResizableRegion } from './components/resizable-region';
 import { Flexbox } from './components/flexbox';
 import { SheetDeclaration } from './flux/stores/workspace-store';
@@ -14,7 +15,21 @@ const COLUMN_META: Record<string, { role: string; label: () => string }> = {
   ThreadList: { role: 'region', label: () => localized('Thread list') },
   MessageList: { role: 'region', label: () => localized('Messages') },
   MessageListSidebar: { role: 'complementary', label: () => localized('Contact panel') },
+  CalendarSidebar: { role: 'complementary', label: () => localized('Calendar sidebar') },
+  CalendarContent: { role: 'region', label: () => localized('Calendar') },
+  ActivityContent: { role: 'region', label: () => localized('Activity') },
+  ContactsSidebar: { role: 'complementary', label: () => localized('Contacts sidebar') },
+  ContactsList: { role: 'region', label: () => localized('Contact list') },
+  ContactsDetail: { role: 'region', label: () => localized('Contact details') },
 };
+
+// The sections share one sidebar width, so switching between them leaves the toolbar in place.
+const COLUMN_WIDTH_KEYS: Record<string, string> = {
+  CalendarSidebar: 'RootSidebar',
+  ContactsSidebar: 'RootSidebar',
+  PreferencesSidebar: 'RootSidebar',
+};
+const columnWidthKey = (id: string) => COLUMN_WIDTH_KEYS[id] || id;
 
 interface SheetLocation {
   id: string;
@@ -32,6 +47,8 @@ interface SheetColumn {
   handle: any;
   location: SheetLocation;
   width: number;
+  /** Registered for the `<location>:Container` role, it lays out the column's contents itself. */
+  Container?: React.ComponentType<{ children: React.ReactNode }>;
 }
 
 interface SheetState {
@@ -60,8 +77,14 @@ export default class Sheet extends React.Component<SheetProps, SheetState> {
     ];
   }
 
+  // Not Utils.isEqualReact: it ignores `id` keys, and SheetDeclarations differ from each
+  // other almost entirely by ids, so switching between two sheets with the same columns
+  // would be a no-op and the root sheet would keep rendering the previous sheet's columns.
   shouldComponentUpdate(nextProps: SheetProps, nextState: SheetState) {
-    return !Utils.isEqualReact(nextProps, this.props) || !Utils.isEqual(nextState, this.state);
+    return (
+      !Utils.isEqual(nextProps, this.props, { functionsAreEqual: true }) ||
+      !Utils.isEqual(nextState, this.state)
+    );
   }
 
   componentDidUpdate(prevProps: SheetProps) {
@@ -80,12 +103,18 @@ export default class Sheet extends React.Component<SheetProps, SheetState> {
 
   _columnFlexboxElements() {
     return this.state.columns.map((column, idx) => {
-      const { maxWidth, minWidth, handle, location, width } = column;
+      const { maxWidth, minWidth, handle, location, width, Container } = column;
       const meta = COLUMN_META[location.id];
       const ariaRole = meta ? meta.role : undefined;
       const ariaLabel = meta ? meta.label() : undefined;
 
       if (minWidth !== maxWidth && maxWidth < FLEX) {
+        const contents = (
+          <InjectedComponentSet
+            direction="column"
+            matching={{ location: location, mode: this.state.mode }}
+          />
+        );
         return (
           <ResizableRegion
             key={idx}
@@ -101,10 +130,13 @@ export default class Sheet extends React.Component<SheetProps, SheetState> {
             maxWidth={maxWidth}
             handle={handle}
           >
-            <InjectedComponentSet
-              direction="column"
-              matching={{ location: location, mode: this.state.mode }}
-            />
+            {Container ? (
+              <InjectedComponentErrorBoundary>
+                <Container>{contents}</Container>
+              </InjectedComponentErrorBoundary>
+            ) : (
+              contents
+            )}
           </ResizableRegion>
         );
       }
@@ -136,7 +168,7 @@ export default class Sheet extends React.Component<SheetProps, SheetState> {
   }
 
   _onColumnResize = (column: SheetColumn, width: number) => {
-    AppEnv.storeColumnWidth({ id: column.location.id, width: width });
+    AppEnv.storeColumnWidth({ id: columnWidthKey(column.location.id), width: width });
     this.props.onColumnSizeChanged(this);
   };
 
@@ -183,8 +215,11 @@ export default class Sheet extends React.Component<SheetProps, SheetState> {
           return m;
         }, 0);
 
-        const width = AppEnv.getColumnWidth(location.id);
-        const col = { maxWidth, minWidth, location, width };
+        const width = AppEnv.getColumnWidth(columnWidthKey(location.id));
+        const [Container] = ComponentRegistry.findComponentsMatching({
+          role: `${location.id}:Container`,
+        });
+        const col = { maxWidth, minWidth, location, width, Container };
         state.columns.push(col);
 
         if (maxWidth > widestWidth) {

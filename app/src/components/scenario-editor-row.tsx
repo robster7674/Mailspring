@@ -1,8 +1,9 @@
 import React from 'react';
 import Rx, { Disposable } from 'rx-lite';
-import { Flexbox } from 'mailspring-component-kit';
 
 import { Template } from './scenario-editor-models';
+import { SettingsRemoveButton, SettingsRow } from './settings-group';
+import { TextSelect } from './text-select';
 
 const SOURCE_SELECT_NULL = 'NULL';
 
@@ -63,9 +64,12 @@ class SourceSelect extends React.Component<SourceSelectProps, SourceSelectState>
   }
 
   _onChange = (event: React.ChangeEvent<HTMLSelectElement>) => {
+    const value = event.target.value === SOURCE_SELECT_NULL ? null : event.target.value;
+    const option = this.state.options.find((o) => o.value === value);
     this.props.onChange({
       target: {
-        value: event.target.value === SOURCE_SELECT_NULL ? null : event.target.value,
+        value,
+        name: option ? option.name : undefined,
       },
     });
   };
@@ -76,14 +80,14 @@ class SourceSelect extends React.Component<SourceSelectProps, SourceSelectState>
     // previous render. To work around this, we coerce null/undefined to SOURCE_SELECT_NULL.
 
     return (
-      <select value={this.props.value || SOURCE_SELECT_NULL} onChange={this._onChange}>
+      <TextSelect value={this.props.value || SOURCE_SELECT_NULL} onChange={this._onChange}>
         <option key={SOURCE_SELECT_NULL} value={SOURCE_SELECT_NULL} />
         {this.state.options.map(({ value, name }) => (
           <option key={value} value={value}>
             {name}
           </option>
         ))}
-      </select>
+      </TextSelect>
     );
   }
 }
@@ -92,22 +96,40 @@ interface ScenarioEditorRowValue {
   templateKey: string;
   comparatorKey: string;
   value: string;
+  valueName?: string;
 }
 
 interface ScenarioEditorRowProps {
   instance: ScenarioEditorRowValue;
+  warning?: string;
   removable: boolean;
+  removeLabel: string;
   templates: Template[];
   onChange: (item: ScenarioEditorRowValue) => void;
-  onInsert: () => void;
   onRemove: () => void;
+  /** Focus moved into the row, or between its own fields. */
+  onFocusIn: () => void;
+  /** Focus left the row, not just moved between its own fields. */
+  onFocusOut: () => void;
 }
 export default class ScenarioEditorRow extends React.Component<ScenarioEditorRowProps> {
   static displayName = 'ScenarioEditorRow';
 
-  _onChangeValue = (event: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
+  _onBlur = (event: React.FocusEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node)) this.props.onFocusOut();
+  };
+
+  _onChangeValue = (event: { target: { value: string; name?: string } }) => {
     const instance = JSON.parse(JSON.stringify(this.props.instance));
     instance.value = event.target.value;
+    // Enum options (folders, labels) are keyed by ids that can change on the server,
+    // so the human-readable name is kept as a fallback for resolving the value later.
+    // A DOM <input> reports `name` as "" rather than undefined, so test for content.
+    if (event.target.name) {
+      instance.valueName = event.target.name;
+    } else {
+      delete instance.valueName;
+    }
     this.props.onChange(instance);
   };
 
@@ -119,7 +141,13 @@ export default class ScenarioEditorRow extends React.Component<ScenarioEditorRow
 
   _onChangeTemplate = (event: React.ChangeEvent<HTMLSelectElement>) => {
     const instance = JSON.parse(JSON.stringify(this.props.instance));
+    const oldTemplate = this.props.templates.find((t) => t.key === instance.templateKey);
     const newTemplate = this.props.templates.find((t) => t.key === event.target.value);
+    // Typed text means nothing to a menu, nor a menu's choice to a text field.
+    if (oldTemplate?.type !== newTemplate.type) {
+      delete instance.value;
+      delete instance.valueName;
+    }
     this.props.onChange(newTemplate.coerceInstance(instance));
   };
 
@@ -130,9 +158,9 @@ export default class ScenarioEditorRow extends React.Component<ScenarioEditorRow
       </option>
     ));
     return (
-      <select value={this.props.instance.templateKey} onChange={this._onChangeTemplate}>
+      <TextSelect value={this.props.instance.templateKey} onChange={this._onChangeTemplate}>
         {options}
-      </select>
+      </TextSelect>
     );
   }
 
@@ -146,9 +174,9 @@ export default class ScenarioEditorRow extends React.Component<ScenarioEditorRow
       return false;
     }
     return (
-      <select value={this.props.instance.comparatorKey} onChange={this._onChangeComparator}>
+      <TextSelect value={this.props.instance.comparatorKey} onChange={this._onChangeComparator}>
         {options}
-      </select>
+      </TextSelect>
     );
   }
 
@@ -164,47 +192,47 @@ export default class ScenarioEditorRow extends React.Component<ScenarioEditorRow
     }
 
     if (template.type === Template.Type.String || template.type === Template.Type.InputString) {
-      return <input type="text" value={this.props.instance.value} onChange={this._onChangeValue} />;
+      return (
+        <input
+          className="text-field"
+          placeholder={template.placeholder}
+          value={this.props.instance.value || ''}
+          onChange={this._onChangeValue}
+        />
+      );
     }
     return false;
-  }
-
-  _renderActions() {
-    return (
-      <div className="actions">
-        {this.props.removable && (
-          <div className="btn" onClick={this.props.onRemove}>
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-              <path d="M1 5h8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-          </div>
-        )}
-        <div className="btn" onClick={this.props.onInsert}>
-          <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-            <path d="M5 1v8M1 5h8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          </svg>
-        </div>
-      </div>
-    );
   }
 
   render() {
     const template = this.props.templates.find((t) => t.key === this.props.instance.templateKey);
     if (!template) {
       return (
-        <span> Could not find template for instance key: {this.props.instance.templateKey}</span>
+        <SettingsRow>
+          Could not find template for instance key: {this.props.instance.templateKey}
+        </SettingsRow>
       );
     }
+    const { warning } = this.props;
     return (
-      <Flexbox direction="row" className="well-row">
-        <div style={{ flex: 1, display: 'flex', flexWrap: 'wrap' }}>
+      <SettingsRow
+        onFocus={this.props.onFocusIn}
+        onBlur={this._onBlur}
+        hint={warning && { type: 'warning', message: warning }}
+      >
+        {/* Takes the focus a menu choice leaves, so choosing doesn't count as leaving the row. */}
+        <span className="scenario-editor-fields" tabIndex={-1}>
           {this._renderTemplateSelect()}
           {this._renderComparator(template)}
-          <span>{template.valueLabel}</span>
+          {template.valueLabel && (
+            <span className="scenario-editor-value-label">{template.valueLabel}</span>
+          )}
           {this._renderValue(template)}
-        </div>
-        {this._renderActions()}
-      </Flexbox>
+        </span>
+        {this.props.removable && (
+          <SettingsRemoveButton label={this.props.removeLabel} onClick={this.props.onRemove} />
+        )}
+      </SettingsRow>
     );
   }
 }

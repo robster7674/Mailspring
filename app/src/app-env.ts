@@ -44,6 +44,10 @@ export default class AppEnvConstructor {
   savedState: any;
   isReloading: boolean;
 
+  // True once the constructor finishes. Guards against config IPC arriving
+  // re-entrantly mid-boot, before our other singletons are assigned.
+  bootComplete = false;
+
   /*
   Section: Construction and Destruction
   */
@@ -75,11 +79,6 @@ export default class AppEnvConstructor {
 
     document.body.classList.add(`platform-${process.platform}`);
     document.body.classList.add(`window-type-${windowType}`);
-
-    // Make react.js faster
-    if (!devMode && process.env.NODE_ENV == null) {
-      process.env.NODE_ENV = 'production';
-    }
 
     // Setup config and load it immediately so it's available to our singletons
     // and doesn't emit events later when it loads
@@ -142,6 +141,8 @@ export default class AppEnvConstructor {
         this.fixStaleWin32LaunchOnSystemStart();
       }, 1000);
     }
+
+    this.bootComplete = true;
   }
 
   fixStaleWin32LaunchOnSystemStart() {
@@ -263,7 +264,25 @@ export default class AppEnvConstructor {
     }
 
     try {
-      extra.pluginIds = this._findPluginsFromError(error);
+      const matchedPackages = this._findPluginsFromError(error);
+      extra.pluginIds = matchedPackages.map((pkg) => pkg.name);
+
+      // Errors thrown from user-installed third-party (community) plugins are
+      // outside our control (stale APIs, missing deps, plugin bugs) and
+      // reporting them to Sentry creates noise we cannot act on — mirrors the
+      // reasoning in PackageManager.activatePackage for activation failures.
+      // Only skip when the crash's culprit frame (the top of the stack,
+      // i.e. where it was actually thrown) is inside a community plugin —
+      // not merely because some plugin frame appears elsewhere in the call
+      // chain. That keeps a core regression reachable through a plugin's
+      // callback from being silently swallowed.
+      const culpritPackages = this._culpritPackagesFromError(error);
+      if (
+        culpritPackages.length > 0 &&
+        culpritPackages.every((pkg) => !pkg.directory.startsWith(this.packages.resourcePath))
+      ) {
+        return;
+      }
     } catch (err) {
       // can happen when an error is thrown very early
       extra.pluginIds = [];
@@ -307,13 +326,26 @@ export default class AppEnvConstructor {
     const stackPaths = error.stack.match(/((?:\/[\w-_]+)+)/g) || [];
     const stackPathComponents = [...new Set(stackPaths.flatMap((p) => p.split('/')))];
 
-    const names = [];
-    for (const pkg of this.packages.getActivePackages()) {
-      if (stackPathComponents.includes(path.basename(pkg.directory))) {
-        names.push(pkg.name);
-      }
+    return this.packages
+      .getActivePackages()
+      .filter((pkg) => stackPathComponents.includes(path.basename(pkg.directory)));
+  }
+
+  // Like `_findPluginsFromError`, but only considers the top frame of the
+  // stack (the culprit — where the error was actually thrown), not every
+  // frame in the call chain. V8 stacks are newest-first, so that's the
+  // first "at ..." line after the message.
+  _culpritPackagesFromError(error) {
+    if (!error.stack || typeof error.stack !== 'string') {
+      return [];
     }
-    return names;
+    const topFrame = error.stack.split('\n')[1] || '';
+    const stackPaths = topFrame.match(/((?:\/[\w-_]+)+)/g) || [];
+    const stackPathComponents = [...new Set(stackPaths.flatMap((p) => p.split('/')))];
+
+    return this.packages
+      .getActivePackages()
+      .filter((pkg) => stackPathComponents.includes(path.basename(pkg.directory)));
   }
 
   /*
@@ -590,15 +622,21 @@ export default class AppEnvConstructor {
     return this.center();
   }
 
-  // Returns true if the dimensions are useable, false if they should be ignored.
-  // Work around for https://github.com/atom/electron/issues/473
+  // False for a window on no display: Windows' minimized -32000 (electron/electron#473), or a monitor
+  // since unplugged. A display above or left of the main one has negative coordinates.
   isValidDimensions({
     x,
     y,
     width,
     height,
   }: { x?: number; y?: number; width?: number; height?: number } = {}) {
-    return width > 0 && height > 0 && x + width > 0 && y + height > 0;
+    if (!(width > 0 && height > 0)) return false;
+    return require('@electron/remote')
+      .screen.getAllDisplays()
+      .some(
+        ({ workArea: a }) =>
+          x < a.x + a.width && x + width > a.x && y < a.y + a.height && y + height > a.y
+      );
   }
 
   getDefaultWindowDimensions() {
@@ -629,10 +667,11 @@ export default class AppEnvConstructor {
       dimensions = this.getDefaultWindowDimensions();
     }
 
-    // Amazingly, Wayland doesn't let apps adjust the positions of their windows, only their size.
-    // This is wild and users seem to dislike it, but we'll let the app use it's default position,
-    // and avoid interfering with any userland scripts / extensions users have to save their settings.
-    if (!isWaylandSession()) {
+    // Wayland lets an app size its window but not position it, so restore only the size there and
+    // leave placement to the compositor and any userland scripts / extensions that remember it.
+    if (isWaylandSession()) {
+      this.setSize(dimensions.width, dimensions.height);
+    } else {
       this.setWindowDimensions(dimensions);
     }
 
@@ -677,6 +716,7 @@ export default class AppEnvConstructor {
     const { windowType } = this.getLoadSettings();
 
     this.themes.loadStaticStylesheets();
+    this.themes.saveWindowBackground();
     this.initializeBasicSheet();
     this.initializeReactRoot();
     this.packages.activatePackages(windowType);
@@ -740,7 +780,11 @@ export default class AppEnvConstructor {
   // This also means that the windowType has changed and a different set of
   // plugins needs to be loaded.
   populateHotWindow(newLoadSettings) {
+    const previousWindowType = loadSettings.windowType;
     loadSettings = newLoadSettings;
+
+    document.body.classList.remove(`window-type-${previousWindowType}`);
+    document.body.classList.add(`window-type-${loadSettings.windowType}`);
 
     this.packages.activatePackages(loadSettings.windowType);
 

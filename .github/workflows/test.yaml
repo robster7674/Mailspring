@@ -7,30 +7,28 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
+        # The runner image usually has all of these, and its apt mirror is sometimes unreachable.
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y \
-            xvfb \
-            dbus-x11 \
-            libgbm1 \
-            libnss3 \
-            libasound2 \
-            libatk1.0-0 \
-            libatk-bridge2.0-0 \
-            libgtk-3-0
+          packages="xvfb libgbm1 libnss3 libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libgtk-3-0t64"
+          if dpkg -s $packages > /dev/null 2>&1; then
+            echo "All present: $packages"
+          else
+            sudo apt-get update -y -o Acquire::Retries=3
+            sudo apt-get install -y -o Acquire::Retries=3 $packages
+          fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
@@ -42,6 +40,13 @@ jobs:
       - name: Run Typecheck
         run: npm run typecheck
 
+      # Ubuntu 23.10+ restricts unprivileged user namespaces through AppArmor, so
+      # Electron cannot use its namespace sandbox and falls back to the SUID helper,
+      # which is not setuid root inside node_modules. Re-allow the namespace sandbox
+      # rather than passing --no-sandbox, so the tests run the way the app ships.
+      - name: Allow Electron's namespace sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run tests
-        run: dbus-launch --exit-with-session xvfb-run -a npm test
+        run: dbus-run-session -- xvfb-run -a npm test
         timeout-minutes: 20

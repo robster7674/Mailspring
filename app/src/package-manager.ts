@@ -54,7 +54,12 @@ export default class PackageManager {
     AppEnv.config.onDidChange('identity', () => {
       if (!this.identityPresent && !!AppEnv.config.get('identity')) {
         this.identityPresent = true;
-        this.activatePackages(AppEnv.getLoadSettings().windowType);
+        // Config IPC can arrive re-entrantly mid-boot; skip until AppEnv is
+        // ready. startWindow()/populateHotWindow() will activate packages
+        // again once boot finishes.
+        if (AppEnv.bootComplete) {
+          this.activatePackages(AppEnv.getLoadSettings().windowType);
+        }
       }
     });
   }
@@ -108,7 +113,7 @@ export default class PackageManager {
         this.activatePackage(w);
       }
       this.waiting = [];
-    }, 2500);
+    }, 800);
   }
 
   activatePackage(pkg: Package) {
@@ -135,7 +140,7 @@ export default class PackageManager {
         localized(
           `This plugin or theme %@ does not list "mailspring" in it's package.json's "engines" field. Ask the developer to test the plugin with Mailspring and add it, or follow the instructions here: %@`,
           pkg.name,
-          `http://support.getmailspring.com/hc/en-us/articles/115001918391`
+          `https://getmailspring.com/docs/updating-an-n1-nylas-mail-theme-for-mailspring`
         )
       );
       return;
@@ -250,7 +255,7 @@ export default class PackageManager {
         new Error(
           localized(
             `The plugin or theme you selected has not been upgraded to support Mailspring. If you're the developer, update the package.json's engines field to include "mailspring".\n\nFor more information, see this migration guide: %@`,
-            `http://support.getmailspring.com/hc/en-us/articles/115001918391`
+            `https://getmailspring.com/docs/updating-an-n1-nylas-mail-theme-for-mailspring`
           )
         )
       );
