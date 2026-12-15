@@ -10,7 +10,12 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
+      # The mailsync submodule points at robster7674/Mailspring-Sync, whose commits have no
+      # prebuilt binary on Mailspring's S3. With the submodule present, postinstall skips that
+      # download; the specs never start mailsync.
       - uses: actions/checkout@v7
+        with:
+          submodules: true
 
       - name: Install system dependencies
         env:

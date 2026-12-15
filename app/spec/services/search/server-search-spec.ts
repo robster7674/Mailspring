@@ -9,7 +9,8 @@ import { searchMailServers, ServerSearch } from '../../../src/services/search/se
 
 const gmail = new Account({ id: 'a1', provider: 'gmail' });
 const imap = new Account({ id: 'a2', provider: 'imap' });
-const accounts = { a1: gmail, a2: imap };
+const archive = new Account({ id: 'a3', provider: 'local' });
+const accounts = { a1: gmail, a2: imap, a3: archive };
 
 describe('searchMailServers', function () {
   let sent: { accountId: string; packet: any }[];
@@ -104,6 +105,13 @@ describe('searchMailServers', function () {
       ['a2', 'skipped'],
       ['unknown', 'skipped'],
     ]);
+  });
+
+  it('skips a local archive, which has no server to search', async function () {
+    clients.a3 = { spawned: true };
+    const s = search(['a3']);
+    expect(sent).toEqual([]);
+    expect(await s.done).toEqual([{ accountId: 'a3', status: 'skipped' }]);
   });
 
   it('skips an account whose cache is being reset', async function () {

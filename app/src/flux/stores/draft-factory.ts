@@ -14,6 +14,7 @@ import InlineStyleTransformer from '../../services/inline-style-transformer';
 import SanitizeTransformer from '../../services/sanitize-transformer';
 import DOMUtils from '../../dom-utils';
 import { Thread } from '../models/thread';
+import { Account } from '../models/account';
 import { convertToPlainText, convertFromHTML } from '../../components/composer-editor/conversion';
 import {
   wrapPlaintext,
@@ -497,10 +498,12 @@ class DraftFactory {
     return defaultMe;
   }
 
+  // Never a local archive: it has no server to send from.
   _accountForNewDraft() {
+    const canSend = (account: Account) => account && !account.isLocalArchive();
     const defAccountId = AppEnv.config.get('core.sending.defaultAccountIdForSend');
     const account = AccountStore.accountForId(defAccountId);
-    if (account) return account;
+    if (canSend(account)) return account;
 
     const perspectiveAccountIds = FocusedPerspectiveStore.current().accountIds;
 
@@ -508,13 +511,15 @@ class DraftFactory {
       const focusedThread = FocusedContentStore.focused('thread');
       if (focusedThread && perspectiveAccountIds.includes(focusedThread.accountId)) {
         const focusedAccount = AccountStore.accountForId(focusedThread.accountId);
-        if (focusedAccount) return focusedAccount;
+        if (canSend(focusedAccount)) return focusedAccount;
       }
     }
 
-    const focusedAccountId = perspectiveAccountIds[0];
-    if (focusedAccountId) return AccountStore.accountForId(focusedAccountId);
-    return AccountStore.accounts()[0];
+    const focusedAccount = perspectiveAccountIds
+      .map((id) => AccountStore.accountForId(id))
+      .find(canSend);
+    if (focusedAccount) return focusedAccount;
+    return AccountStore.accounts().find(canSend) || AccountStore.accounts()[0];
   }
 }
 

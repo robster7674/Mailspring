@@ -52,6 +52,8 @@ class OnboardingStore extends MailspringStore {
         this._pageStack = ['account-choose', 'account-settings-outlook'];
       } else if (this._account.provider === 'imap') {
         this._pageStack = ['account-choose', 'account-settings', 'account-settings-imap'];
+      } else if (this._account.provider === 'local') {
+        this._pageStack = ['account-choose', 'account-settings-local'];
       } else {
         this._pageStack = ['account-choose', 'account-settings'];
       }
@@ -93,13 +95,15 @@ class OnboardingStore extends MailspringStore {
           ? 'account-settings-o365'
           : provider === 'outlook'
             ? 'account-settings-outlook'
-            : 'account-settings';
+            : provider === 'local'
+              ? 'account-settings-local'
+              : 'account-settings';
 
     // Don't carry over any type-specific account information
     this._onSetAccount(
       new Account({
         emailAddress: this._account.emailAddress,
-        name: this._account.name,
+        name: provider === 'local' ? localized('Archive') : this._account.name,
         settings: {},
         provider,
       })

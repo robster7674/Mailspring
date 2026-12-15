@@ -1,3 +1,4 @@
 [submodule "mailsync"]
 	path = mailsync
-	url = https://github.com/Foundry376/Mailspring-Sync.git
+	url = https://github.com/robster7674/Mailspring-Sync.git
+	branch = feature/local-archive

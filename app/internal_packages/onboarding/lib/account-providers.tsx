@@ -166,6 +166,18 @@ const AccountProviders = [
     headerIcon: 'setup-icon-provider-imap.png',
     color: '#aaa',
   },
+  {
+    provider: 'local',
+    displayName: localized('Local Archive'),
+    displayNameShort: localized('Local Archive'),
+    title: localized('Add a local archive'),
+    note: localized(
+      'Keep mail in a folder on this computer. Each message is stored as an .eml file,\nso the archive stays readable without Mailspring.'
+    ),
+    icon: 'ic-settings-account-imap.png',
+    headerIcon: 'setup-icon-provider-imap.png',
+    color: '#aaa',
+  },
 ];
 
 export default AccountProviders;
